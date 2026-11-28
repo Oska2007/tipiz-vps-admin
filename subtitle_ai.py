@@ -1,372 +1,461 @@
 #!/usr/bin/env python3
-"""Local-only subtitle generator for TIPIZ VPS Admin.
+"""English speech recognition + English-to-Sinhala subtitle translation.
 
-Speech recognition: Faster-Whisper (CPU INT8)
-English -> Sinhala translation: HPLT English-Sinhala Marian model, converted to CTranslate2 INT8
-No hosted API or API key is used.
+The source media is assumed to contain English speech. Whisper is therefore
+loaded from the English-only medium.en checkpoint and called with
+language='en', task='transcribe'.
 """
-
 from __future__ import annotations
 
 import argparse
-import gc
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
+import time
 from pathlib import Path
+from typing import Any, Iterable
 
-
-BASE_DIR = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent
 try:
-    from dotenv import load_dotenv
-    load_dotenv(BASE_DIR / ".env")
-except Exception:
+    from dotenv import load_dotenv  # type: ignore
+    load_dotenv(ROOT / ".env", override=False)
+except ImportError:
+    # The worker receives .env through Node's dotenv; standalone use remains
+    # supported with environment variables or defaults if python-dotenv is absent.
     pass
 
-MODELS_DIR = BASE_DIR / "models"
-HF_HOME = Path(os.environ.get("HF_HOME", MODELS_DIR / "huggingface"))
-WHISPER_CACHE = Path(os.environ.get("FASTER_WHISPER_CACHE", MODELS_DIR / "faster-whisper"))
-TRANSLATION_REPO = os.environ.get(
-    "TRANSLATION_REPO", "HPLT/translate-en-si-v2.0-hplt_opus"
-)
-TRANSLATION_DIR = MODELS_DIR / "hplt-en-si-ct2-int8"
+MODELS = Path(os.getenv("MODELS_DIR", ROOT / "models")).resolve()
+WHISPER_REPO = os.getenv("WHISPER_MODEL_ID", "Systran/faster-whisper-medium.en")
+WHISPER_DIR = Path(os.getenv("WHISPER_MODEL_DIR", MODELS / "faster-whisper-medium-en")).resolve()
+HPLT_REPO = os.getenv("TRANSLATION_MODEL_ID", "HPLT/translate-en-si-v2.0-hplt_opus")
+HPLT_SOURCE_DIR = Path(os.getenv("TRANSLATION_SOURCE_DIR", MODELS / "hplt-source")).resolve()
+HPLT_CT2_DIR = Path(os.getenv("TRANSLATION_MODEL_DIR", MODELS / "hplt-en-si-ct2-int8")).resolve()
 
-HF_HOME.mkdir(parents=True, exist_ok=True)
-WHISPER_CACHE.mkdir(parents=True, exist_ok=True)
-os.environ.setdefault("HF_HOME", str(HF_HOME))
-os.environ.setdefault("HUGGINGFACE_HUB_CACHE", str(HF_HOME / "hub"))
-os.environ.setdefault("TRANSFORMERS_CACHE", str(HF_HOME / "transformers"))
-os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-os.environ.setdefault("OMP_NUM_THREADS", os.environ.get("TRANSLATION_CPU_THREADS", "1"))
-os.environ.setdefault("MKL_NUM_THREADS", os.environ.get("TRANSLATION_CPU_THREADS", "1"))
+WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+WHISPER_CPU_THREADS = max(1, int(os.getenv("WHISPER_CPU_THREADS", "2")))
+TRANSLATION_CPU_THREADS = max(1, int(os.getenv("TRANSLATION_CPU_THREADS", "2")))
+WHISPER_BEAM_SIZE = max(1, int(os.getenv("WHISPER_BEAM_SIZE", "5")))
+TRANSLATION_BEAM_SIZE = max(1, int(os.getenv("TRANSLATION_BEAM_SIZE", "4")))
 
 
-def emit(event: str, **data: object) -> None:
-    print(json.dumps({"event": event, **data}, ensure_ascii=False), flush=True)
+def emit(event: str, **payload: Any) -> None:
+    print(json.dumps({"event": event, **payload}, ensure_ascii=False), flush=True)
 
 
-def progress(stage: str, percent: int | None = None, detail: str = "") -> None:
-    emit("progress", stage=stage, progress=percent, detail=detail)
+def get_duration(media_path: Path) -> float:
+    """Read media duration through PyAV (also used internally by faster-whisper)."""
+    try:
+        import av  # type: ignore
+        with av.open(str(media_path)) as container:
+            if container.duration:
+                return float(container.duration) / float(av.time_base)
+            if container.streams.audio:
+                stream = container.streams.audio[0]
+                if stream.duration and stream.time_base:
+                    return float(stream.duration * stream.time_base)
+    except Exception:
+        pass
+    return 0.0
 
 
-def format_timestamp(seconds: float, srt: bool = True) -> str:
+def download_whisper_model() -> Path:
+    from huggingface_hub import snapshot_download
+
+    WHISPER_DIR.parent.mkdir(parents=True, exist_ok=True)
+    required = ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]
+    if all((WHISPER_DIR / name).is_file() for name in required):
+        return WHISPER_DIR
+
+    emit("progress", stage="Downloading Whisper medium.en model", progress=2,
+         detail=f"Hugging Face: {WHISPER_REPO}")
+    snapshot_download(
+        repo_id=WHISPER_REPO,
+        local_dir=str(WHISPER_DIR),
+        allow_patterns=[
+            "config.json", "model.bin", "tokenizer.json", "vocabulary.txt",
+            "preprocessor_config.json", "README.md", ".gitattributes",
+        ],
+    )
+    missing = [name for name in required if not (WHISPER_DIR / name).is_file()]
+    if missing:
+        raise RuntimeError(f"Whisper download is incomplete; missing: {', '.join(missing)}")
+    return WHISPER_DIR
+
+
+def download_hplt_source() -> tuple[Path, Path]:
+    from huggingface_hub import hf_hub_download
+
+    HPLT_SOURCE_DIR.mkdir(parents=True, exist_ok=True)
+    files = ["model.npz.best-chrf.npz", "model.en-si.spm"]
+    resolved: dict[str, Path] = {}
+    for i, name in enumerate(files, start=1):
+        target = HPLT_SOURCE_DIR / name
+        if not target.is_file() or target.stat().st_size == 0:
+            emit("progress", stage="Downloading English-to-Sinhala model", progress=5 + i * 2,
+                 detail=f"{HPLT_REPO}: {name}")
+            downloaded = Path(hf_hub_download(
+                repo_id=HPLT_REPO,
+                filename=name,
+                local_dir=str(HPLT_SOURCE_DIR),
+            ))
+            if downloaded.resolve() != target.resolve() and downloaded.is_file():
+                shutil.copy2(downloaded, target)
+        resolved[name] = target
+    for name, file_path in resolved.items():
+        if not file_path.is_file() or file_path.stat().st_size == 0:
+            raise RuntimeError(f"HPLT model download missing or empty: {name}")
+    return resolved[files[0]], resolved[files[1]]
+
+
+def create_marian_vocab(spm_path: Path, out_path: Path) -> None:
+    """Write the YAML token->id vocabulary CTranslate2's Marian converter expects.
+
+    JSON-quoted YAML scalars are used so special SentencePiece tokens are safe
+    (including quotes, colons, and angle brackets).
+    """
+    import sentencepiece as spm  # type: ignore
+
+    tokenizer = spm.SentencePieceProcessor(model_file=str(spm_path))
+    lines = []
+    for token_id in range(tokenizer.get_piece_size()):
+        token = tokenizer.id_to_piece(token_id)
+        lines.append(f"{json.dumps(token, ensure_ascii=False)}: {token_id}\n")
+    out_path.write_text("".join(lines), encoding="utf-8")
+
+
+def ensure_hplt_ct2_model() -> Path:
+    import ctranslate2  # type: ignore
+    from ctranslate2.converters import MarianConverter  # type: ignore
+
+    model_file, spm_file = download_hplt_source()
+    if (HPLT_CT2_DIR / "model.bin").is_file() and (HPLT_CT2_DIR / "config.json").is_file():
+        return HPLT_CT2_DIR
+
+    HPLT_CT2_DIR.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = HPLT_CT2_DIR.with_name(HPLT_CT2_DIR.name + ".building")
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    tmp_dir.mkdir(parents=True)
+
+    src_vocab = HPLT_SOURCE_DIR / "source.vocab.yml"
+    tgt_vocab = HPLT_SOURCE_DIR / "target.vocab.yml"
+    create_marian_vocab(spm_file, src_vocab)
+    # The HPLT EN-SI release uses one shared SentencePiece vocabulary.
+    shutil.copyfile(src_vocab, tgt_vocab)
+
+    emit("progress", stage="Preparing Sinhala translation model", progress=10,
+         detail="Converting HPLT Marian model to CTranslate2 INT8")
+    try:
+        converter = MarianConverter(str(model_file), [str(src_vocab), str(tgt_vocab)])
+        converter.convert(str(tmp_dir), quantization="int8")
+        if not (tmp_dir / "model.bin").is_file() or not (tmp_dir / "config.json").is_file():
+            raise RuntimeError("CTranslate2 conversion finished without model.bin/config.json")
+        if HPLT_CT2_DIR.exists():
+            shutil.rmtree(HPLT_CT2_DIR)
+        tmp_dir.rename(HPLT_CT2_DIR)
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    return HPLT_CT2_DIR
+
+
+def load_whisper_model():
+    from faster_whisper import WhisperModel  # type: ignore
+
+    model_path = download_whisper_model()
+    return WhisperModel(
+        str(model_path),
+        device="cpu",
+        compute_type=WHISPER_COMPUTE_TYPE,
+        cpu_threads=WHISPER_CPU_THREADS,
+        num_workers=1,
+    )
+
+
+def load_translation_engine():
+    import ctranslate2  # type: ignore
+    import sentencepiece as spm  # type: ignore
+
+    model_dir = ensure_hplt_ct2_model()
+    spm_path = HPLT_SOURCE_DIR / "model.en-si.spm"
+    tokenizer = spm.SentencePieceProcessor(model_file=str(spm_path))
+    translator = ctranslate2.Translator(
+        str(model_dir),
+        device="cpu",
+        compute_type="int8",
+        intra_threads=TRANSLATION_CPU_THREADS,
+        inter_threads=1,
+    )
+    return tokenizer, translator
+
+
+def format_timestamp(seconds: float) -> str:
     milliseconds = max(0, int(round(float(seconds) * 1000)))
     hours, remainder = divmod(milliseconds, 3_600_000)
     minutes, remainder = divmod(remainder, 60_000)
     secs, millis = divmod(remainder, 1000)
-    separator = "," if srt else "."
-    return f"{hours:02d}:{minutes:02d}:{secs:02d}{separator}{millis:03d}"
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
 
-def clean_text(text: str) -> str:
-    text = str(text or "").replace("\x00", " ")
-    text = re.sub(r"\s+", " ", text).strip()
-    text = text.replace("-->", "→")
-    return text
+def clean_subtitle_text(value: str) -> str:
+    value = re.sub(r"\s+", " ", str(value or "")).strip()
+    return value.replace("\x00", "")
 
 
-def write_srt(cues: list[dict[str, object]], output_path: Path) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    blocks: list[str] = []
+def build_word_cues(segments: Iterable[Any], duration: float) -> list[dict[str, Any]]:
+    words: list[dict[str, Any]] = []
+    for segment in segments:
+        seg_text = clean_subtitle_text(getattr(segment, "text", ""))
+        if not seg_text:
+            continue
+        start = max(0.0, float(getattr(segment, "start", 0.0) or 0.0))
+        end = max(start + 0.15, float(getattr(segment, "end", start + 0.2) or start + 0.2))
+        seg_words = list(getattr(segment, "words", None) or [])
+        if seg_words and all(getattr(word, "start", None) is not None and getattr(word, "end", None) is not None for word in seg_words):
+            for word in seg_words:
+                text = clean_subtitle_text(getattr(word, "word", ""))
+                if text:
+                    w_start = max(start, float(word.start))
+                    w_end = max(w_start + 0.08, float(word.end))
+                    words.append({"start": w_start, "end": w_end, "text": text})
+        else:
+            parts = re.findall(r"\S+", seg_text)
+            if not parts:
+                continue
+            # Allocate timing by character length to avoid equal-duration timing drift.
+            weights = [max(1, len(p)) for p in parts]
+            total_weight = sum(weights)
+            cursor = start
+            for part, weight in zip(parts, weights):
+                piece_end = cursor + (end - start) * weight / total_weight
+                words.append({"start": cursor, "end": piece_end, "text": part})
+                cursor = piece_end
+
+    words.sort(key=lambda item: (item["start"], item["end"]))
+    cues: list[dict[str, Any]] = []
+    current: list[dict[str, Any]] = []
+
+    def flush() -> None:
+        nonlocal current
+        if not current:
+            return
+        text = " ".join(w["text"].strip() for w in current).strip()
+        start_t = float(current[0]["start"])
+        end_t = max(start_t + 0.15, float(current[-1]["end"]))
+        if duration > 0:
+            end_t = min(end_t, duration)
+        if text and end_t > start_t:
+            cues.append({"start": start_t, "end": end_t, "text": text})
+        current = []
+
+    for word in words:
+        if not current:
+            current = [word]
+            continue
+        text_now = " ".join(w["text"].strip() for w in current)
+        pause = float(word["start"]) - float(current[-1]["end"])
+        span = float(word["end"]) - float(current[0]["start"])
+        punctuation_end = bool(re.search(r"[.!?][\"'’”)]*$", current[-1]["text"]))
+        should_break = (
+            len(current) >= 7
+            or len(text_now) + len(word["text"]) + 1 > 48
+            or span >= 4.5
+            or pause > 0.65
+            or punctuation_end
+        )
+        if should_break:
+            flush()
+        current.append(word)
+    flush()
+
+    # Resolve rare rounding overlaps while retaining each cue's original timing.
+    for index in range(1, len(cues)):
+        if cues[index]["start"] < cues[index - 1]["end"]:
+            midpoint = (cues[index]["start"] + cues[index - 1]["end"]) / 2
+            cues[index - 1]["end"] = max(cues[index - 1]["start"] + 0.08, midpoint)
+            cues[index]["start"] = max(cues[index]["start"], midpoint)
+    return [cue for cue in cues if cue["end"] > cue["start"] and cue["text"]]
+
+
+def write_srt(cues: list[dict[str, Any]], output_path: Path) -> None:
+    if not cues:
+        raise RuntimeError("Whisper returned no speech cues; English subtitle would be empty.")
+    blocks = []
     for index, cue in enumerate(cues, start=1):
-        text = clean_text(str(cue.get("text", "")))
+        text = clean_subtitle_text(cue["text"])
         if not text:
             continue
-        start = float(cue["start"])
-        end = float(cue["end"])
-        if end <= start:
-            end = start + 0.8
         blocks.append(
-            f"{index}\n{format_timestamp(start)} --> {format_timestamp(end)}\n{text}"
+            f"{index}\n{format_timestamp(cue['start'])} --> {format_timestamp(cue['end'])}\n{text}"
         )
     if not blocks:
-        raise RuntimeError("No subtitle cues were generated.")
+        raise RuntimeError("No non-empty subtitle cues were generated.")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
 
 
-def parse_subtitle_file(input_path: Path) -> list[dict[str, object]]:
-    raw = input_path.read_text(encoding="utf-8-sig", errors="replace")
-    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
-    blocks = re.split(r"\n\s*\n", raw.strip())
-    cues: list[dict[str, object]] = []
-
-    timestamp_pattern = re.compile(
-        r"^(?P<start>(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{1,3})\s+-->\s+"
-        r"(?P<end>(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{1,3})(?:\s+.*)?$"
+def parse_srt(path: Path) -> list[dict[str, Any]]:
+    text = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    pattern = re.compile(
+        r"(?m)^\s*(?:(?:\d+)\s*\n)?"
+        r"(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*"
+        r"(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})[^\n]*\n"
+        r"(.*?)(?=\n\s*\n|\Z)",
+        re.S,
     )
-
     def to_seconds(value: str) -> float:
-        value = value.replace(",", ".")
-        parts = value.split(":")
-        if len(parts) == 2:
-            hours = 0
-            minutes = int(parts[0])
-            seconds_part = parts[1]
-        elif len(parts) == 3:
-            hours = int(parts[0])
-            minutes = int(parts[1])
-            seconds_part = parts[2]
-        else:
-            raise ValueError(f"Invalid timestamp: {value}")
-        seconds, millis = seconds_part.split(".", 1)
-        millis = (millis + "000")[:3]
-        return hours * 3600 + minutes * 60 + int(seconds) + int(millis) / 1000
+        h, m, rest = value.replace(",", ".").split(":")
+        sec, ms = rest.split(".")
+        return int(h) * 3600 + int(m) * 60 + int(sec) + int(ms.ljust(3, "0")[:3]) / 1000
 
-    for block in blocks:
-        lines = block.split("\n")
-        timing_index = next((i for i, line in enumerate(lines) if "-->" in line), -1)
-        if timing_index < 0:
-            continue
-        match = timestamp_pattern.match(lines[timing_index].strip())
-        if not match:
-            continue
-        try:
-            start = to_seconds(match.group("start"))
-            end = to_seconds(match.group("end"))
-        except (ValueError, IndexError):
-            continue
-        if end <= start:
-            continue
-        text_lines = lines[timing_index + 1 :]
-        text = " ".join(line.strip() for line in text_lines if line.strip())
-        text = re.sub(r"<[^>]*>", "", text)
-        text = re.sub(r"\{\\[^}]+\}", "", text)
-        text = clean_text(text)
-        if text:
-            cues.append({"start": start, "end": end, "text": text})
-
+    cues = []
+    for match in pattern.finditer(text):
+        cue_text = clean_subtitle_text(match.group(3))
+        start, end = to_seconds(match.group(1)), to_seconds(match.group(2))
+        if cue_text and end > start:
+            cues.append({"start": start, "end": end, "text": cue_text})
+    if not cues:
+        raise RuntimeError(f"Subtitle file has no valid non-empty cues: {path}")
     return cues
 
 
-def generate_english_subtitles(audio_path: Path, output_path: Path) -> None:
-    progress("Loading Faster-Whisper model", 5, "Loading local speech-recognition model.")
-    from faster_whisper import WhisperModel
+def translate_cues_to_sinhala(cues: list[dict[str, Any]], tokenizer: Any, translator: Any) -> list[dict[str, Any]]:
+    translated: list[dict[str, Any]] = []
+    batch_size = 12
+    total = len(cues)
+    for start_index in range(0, total, batch_size):
+        batch = cues[start_index:start_index + batch_size]
+        token_batch = [tokenizer.encode(cue["text"], out_type=str) for cue in batch]
+        results = translator.translate_batch(
+            token_batch,
+            beam_size=TRANSLATION_BEAM_SIZE,
+            max_batch_size=batch_size,
+            max_decoding_length=192,
+            length_penalty=1.0,
+        )
+        for original, result in zip(batch, results):
+            hypothesis = result.hypotheses[0] if result.hypotheses else []
+            target_text = clean_subtitle_text(tokenizer.decode(hypothesis))
+            if not target_text:
+                # Never create a blank VTT cue. Keep the English line as a last-resort fallback.
+                target_text = original["text"]
+            translated.append({
+                "start": original["start"],
+                "end": original["end"],
+                "text": target_text,
+            })
+        done = min(total, start_index + len(batch))
+        emit("progress", stage="Translating English subtitles to Sinhala",
+             progress=65 + (done / max(1, total)) * 30,
+             detail=f"Translated {done}/{total} subtitle cues")
+    return translated
 
-    model_name = os.environ.get("WHISPER_MODEL", "small")
-    cpu_threads = max(1, int(os.environ.get("WHISPER_CPU_THREADS", "1")))
-    model = WhisperModel(
-        model_name,
-        device="cpu",
-        compute_type=os.environ.get("WHISPER_COMPUTE_TYPE", "int8"),
-        cpu_threads=cpu_threads,
-        num_workers=1,
-        download_root=str(WHISPER_CACHE),
-    )
 
-    progress("Transcribing audio to English", 12, "Whisper is recognizing speech and translating non-English speech to English.")
-    segments, info = model.transcribe(
-        str(audio_path),
-        task="translate",
-        beam_size=max(1, int(os.environ.get("WHISPER_BEAM_SIZE", "5"))),
+def generate_subtitles(media_path: Path, english_output: Path, sinhala_output: Path) -> None:
+    if not media_path.is_file() or media_path.stat().st_size == 0:
+        raise RuntimeError(f"Input media file is missing or empty: {media_path}")
+
+    duration = get_duration(media_path)
+    emit("progress", stage="Loading Whisper medium.en", progress=12,
+         detail="English-only speech recognition on CPU")
+    whisper = load_whisper_model()
+    emit("progress", stage="Generating English subtitles", progress=15,
+         detail="Transcribing audio with word-level timestamps")
+    segments, info = whisper.transcribe(
+        str(media_path),
+        language="en",
+        task="transcribe",
+        beam_size=WHISPER_BEAM_SIZE,
         best_of=1,
-        vad_filter=True,
+        temperature=0.0,
         condition_on_previous_text=False,
-        word_timestamps=False,
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 500},
+        word_timestamps=True,
         without_timestamps=False,
     )
 
-    cues: list[dict[str, object]] = []
+    cues: list[dict[str, Any]] = []
     for segment in segments:
-        text = clean_text(segment.text)
-        if not text:
-            continue
-        cues.append({
-            "start": float(segment.start),
-            "end": float(segment.end),
-            "text": text,
-        })
+        cues.extend(build_word_cues([segment], duration))
+        if duration > 0:
+            pct = min(60.0, 15.0 + (float(segment.end) / duration) * 45.0)
+            emit("progress", stage="Generating English subtitles", progress=pct,
+                 detail=f"Recognized audio through {int(segment.end)}s")
 
-    if not cues:
-        raise RuntimeError("Whisper did not detect any speech in the audio.")
+    # A second merge/overlap pass keeps cues in chronological order when segment fallbacks meet.
+    cues.sort(key=lambda cue: cue["start"])
+    for index in range(1, len(cues)):
+        if cues[index]["start"] < cues[index - 1]["end"]:
+            cut = (cues[index]["start"] + cues[index - 1]["end"]) / 2
+            cues[index - 1]["end"] = max(cues[index - 1]["start"] + 0.08, cut)
+            cues[index]["start"] = max(cues[index]["start"], cut)
+    cues = [cue for cue in cues if cue["text"] and cue["end"] > cue["start"]]
+    write_srt(cues, english_output)
+    emit("progress", stage="English subtitles generated", progress=62,
+         detail=f"{len(cues)} English cues; detected language: {getattr(info, 'language', 'en')}")
 
-    write_srt(cues, output_path)
-    language = getattr(info, "language", "unknown")
-    probability = getattr(info, "language_probability", None)
-    probability_text = f" ({probability:.0%})" if isinstance(probability, (int, float)) else ""
-    emit("message", message=f"Whisper detected source language: {language}{probability_text}; English subtitle cues: {len(cues)}")
-    progress("English subtitles generated", 55, f"Created {len(cues)} timestamped English subtitle cues.")
-
-    del model
-    gc.collect()
-
-
-def ensure_hplt_translation_model() -> tuple[Path, Path]:
-    """Download the CC-BY-4.0 HPLT EN->SI model and convert it to CT2 INT8 once.
-
-    HPLT publishes Marian weights plus a SentencePiece model and vocabulary.
-    CTranslate2's Marian converter expects YAML/JSON token->index vocabularies,
-    so the published ordered vocabulary is converted into two JSON vocab files.
-    """
-    import ctranslate2
-    from huggingface_hub import hf_hub_download
-
-    model_dir = MODELS_DIR / "hplt-source"
-    model_dir.mkdir(parents=True, exist_ok=True)
-
-    progress("Checking HPLT Sinhala translation model", 58, "Preparing local English-to-Sinhala model files.")
-    weights = Path(hf_hub_download(
-        repo_id=TRANSLATION_REPO,
-        filename="model.npz.best-chrf.npz",
-        cache_dir=str(HF_HOME),
-    ))
-    spm_path = Path(hf_hub_download(
-        repo_id=TRANSLATION_REPO,
-        filename="model.en-si.spm",
-        cache_dir=str(HF_HOME),
-    ))
-    vocab_path = Path(hf_hub_download(
-        repo_id=TRANSLATION_REPO,
-        filename="model.en-si.vocab",
-        cache_dir=str(HF_HOME),
-    ))
-
-    if not TRANSLATION_DIR.exists() or not (TRANSLATION_DIR / "model.bin").exists():
-        progress("Converting Sinhala model to CPU INT8", 64, "One-time conversion; this may use CPU and temporary disk space.")
-        token_to_id: dict[str, int] = {}
-        with vocab_path.open("r", encoding="utf-8") as vocab_file:
-            for token_id, line in enumerate(vocab_file):
-                line = line.rstrip("\r\n")
-                if not line:
-                    continue
-                # HPLT's SentencePiece vocabulary stores: token<TAB>score.
-                # Preserve its original row index because it is the model ID.
-                token = line.rsplit("\t", 1)[0]
-                token_to_id[token] = token_id
-
-        if len(token_to_id) < 1000:
-            raise RuntimeError("The downloaded HPLT vocabulary file is incomplete or invalid.")
-
-        source_vocab = model_dir / "source-vocab.yml"
-        target_vocab = model_dir / "target-vocab.yml"
-        source_vocab.write_text(json.dumps(token_to_id, ensure_ascii=False), encoding="utf-8")
-        target_vocab.write_text(json.dumps(token_to_id, ensure_ascii=False), encoding="utf-8")
-
-        converter = ctranslate2.converters.MarianConverter(
-            str(weights),
-            [str(source_vocab), str(target_vocab)],
-        )
-        converter.convert(
-            str(TRANSLATION_DIR),
-            quantization="int8",
-            force=True,
-        )
-
-    return TRANSLATION_DIR, spm_path
-
-
-def translate_to_sinhala(input_path: Path, output_path: Path) -> None:
-    cues = parse_subtitle_file(input_path)
-    if not cues:
-        raise RuntimeError("The English subtitle file contains no valid timestamped cues.")
-
-    import ctranslate2
-    import sentencepiece as sentencepiece
-
-    model_path, spm_path = ensure_hplt_translation_model()
-    cpu_threads = max(1, int(os.environ.get("TRANSLATION_CPU_THREADS", "1")))
-    beam_size = max(1, int(os.environ.get("TRANSLATION_NUM_BEAMS", "4")))
-    batch_size = max(1, min(8, int(os.environ.get("TRANSLATION_BATCH_SIZE", "4"))))
-    max_decoding_length = max(64, int(os.environ.get("TRANSLATION_MAX_DECODING_LENGTH", "256")))
-
-    progress("Loading HPLT Sinhala translation model", 68, "Loading the local INT8 model.")
-    sp = sentencepiece.SentencePieceProcessor(model_file=str(spm_path))
-    translator = ctranslate2.Translator(
-        str(model_path),
-        device="cpu",
-        compute_type="int8",
-        inter_threads=1,
-        intra_threads=cpu_threads,
-    )
-
-    translated_cues: list[dict[str, object]] = []
-    total = len(cues)
-
-    for start_index in range(0, total, batch_size):
-        batch = cues[start_index : start_index + batch_size]
-        tokenized = [sp.encode(str(cue["text"]), out_type=str) for cue in batch]
-        results = translator.translate_batch(
-            tokenized,
-            beam_size=beam_size,
-            max_decoding_length=max_decoding_length,
-            return_scores=False,
-        )
-        if len(results) != len(batch):
-            raise RuntimeError("HPLT returned an unexpected number of translated subtitle cues.")
-
-        for cue, result in zip(batch, results):
-            hypothesis = result.hypotheses[0] if result.hypotheses else []
-            # Marian may return EOS in the hypothesis; do not display it.
-            hypothesis = [token for token in hypothesis if token not in {"</s>", "<pad>"}]
-            translated = sp.decode(hypothesis).strip() if hypothesis else ""
-            translated_text = clean_text(translated)
-            if not translated_text:
-                raise RuntimeError("HPLT returned an empty Sinhala translation for a subtitle cue.")
-            translated_cues.append({
-                "start": cue["start"],
-                "end": cue["end"],
-                "text": translated_text,
-            })
-
-        done = min(total, start_index + len(batch))
-        pct = 70 + int((done / total) * 28)
-        progress("Translating subtitles to Sinhala", pct, f"Translated {done}/{total} subtitle cues.")
-
-    write_srt(translated_cues, output_path)
-    emit("message", message=f"HPLT Sinhala translation completed for {len(translated_cues)} subtitle cues.")
-    progress("Sinhala subtitle generated", 100, f"Created {len(translated_cues)} Sinhala subtitle cues.")
+    emit("progress", stage="Loading English-to-Sinhala model", progress=63,
+         detail="HPLT EN→SI v2.0 OPUS model")
+    tokenizer, translator = load_translation_engine()
+    sinhala_cues = translate_cues_to_sinhala(cues, tokenizer, translator)
+    write_srt(sinhala_cues, sinhala_output)
+    emit("complete", english=str(english_output), sinhala=str(sinhala_output),
+         english_cues=len(cues), sinhala_cues=len(sinhala_cues))
 
 
 def download_models() -> None:
-    progress("Downloading Faster-Whisper model", 5, "This is a one-time model download.")
-    from faster_whisper import WhisperModel
-
-    model_name = os.environ.get("WHISPER_MODEL", "small")
-    model = WhisperModel(
-        model_name,
-        device="cpu",
-        compute_type=os.environ.get("WHISPER_COMPUTE_TYPE", "int8"),
-        cpu_threads=1,
-        num_workers=1,
-        download_root=str(WHISPER_CACHE),
+    emit("progress", stage="Downloading Whisper medium.en", progress=1)
+    whisper_dir = download_whisper_model()
+    emit("progress", stage="Preparing HPLT Sinhala translation model", progress=50)
+    translation_dir = ensure_hplt_ct2_model()
+    # Load both models once to validate their format and CPU runtime compatibility.
+    emit("progress", stage="Checking AI models", progress=95)
+    whisper = load_whisper_model()
+    tokenizer, translator = load_translation_engine()
+    sample = translator.translate_batch(
+        [tokenizer.encode("Hello. How are you?", out_type=str)],
+        beam_size=2,
+        max_decoding_length=64,
     )
-    del model
-    gc.collect()
+    if not sample or not sample[0].hypotheses:
+        raise RuntimeError("Sinhala translation model smoke test returned no output.")
+    sample_text = clean_subtitle_text(tokenizer.decode(sample[0].hypotheses[0]))
+    del whisper, translator, tokenizer
+    emit("complete", whisper_model=str(whisper_dir),
+         translation_model=str(translation_dir),
+         sample_translation=sample_text)
 
-    progress("Downloading and converting HPLT Sinhala model", 55, "Downloading the model weights and preparing local INT8 files.")
-    ensure_hplt_translation_model()
-    progress("AI models ready", 100, "Whisper and HPLT models are downloaded and ready. No API key is required.")
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="TIPIZ local AI subtitle helper")
+    parser = argparse.ArgumentParser(description="TIPIZ subtitle AI")
     subparsers = parser.add_subparsers(dest="command", required=True)
-
-    generate_parser = subparsers.add_parser("generate")
-    generate_parser.add_argument("--audio", required=True, type=Path)
-    generate_parser.add_argument("--output", required=True, type=Path)
-
-    translate_parser = subparsers.add_parser("translate")
-    translate_parser.add_argument("--input", required=True, type=Path)
-    translate_parser.add_argument("--output", required=True, type=Path)
-
-    subparsers.add_parser("download-models")
-
+    process_parser = subparsers.add_parser("process", help="Generate English and Sinhala SRT subtitles")
+    process_parser.add_argument("--input", required=True, type=Path)
+    process_parser.add_argument("--english-output", required=True, type=Path)
+    process_parser.add_argument("--sinhala-output", required=True, type=Path)
+    subparsers.add_parser("download-models", help="Download and validate the configured AI models")
+    subparsers.add_parser("check", help="Check installed Python modules and local model files")
     args = parser.parse_args()
     try:
-        if args.command == "generate":
-            if not args.audio.is_file():
-                raise FileNotFoundError(f"Audio file does not exist: {args.audio}")
-            generate_english_subtitles(args.audio, args.output)
-        elif args.command == "translate":
-            if not args.input.is_file():
-                raise FileNotFoundError(f"Subtitle file does not exist: {args.input}")
-            translate_to_sinhala(args.input, args.output)
+        if args.command == "process":
+            generate_subtitles(args.input.resolve(), args.english_output.resolve(), args.sinhala_output.resolve())
         elif args.command == "download-models":
             download_models()
+        elif args.command == "check":
+            import faster_whisper  # noqa: F401
+            import ctranslate2  # noqa: F401
+            import sentencepiece  # noqa: F401
+            emit("check", python=sys.version.split()[0],
+                 whisper_model_ready=all((WHISPER_DIR / n).is_file() for n in ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]),
+                 translation_model_ready=(HPLT_CT2_DIR / "model.bin").is_file(),
+                 whisper_dir=str(WHISPER_DIR), translation_dir=str(HPLT_CT2_DIR))
         return 0
-    except Exception as error:  # Sent back to Node.js and surfaced in the job details.
-        emit("message", message=f"ERROR: {type(error).__name__}: {error}")
-        print(f"{type(error).__name__}: {error}", file=sys.stderr, flush=True)
+    except Exception as exc:
+        print(f"SUBTITLE_AI_ERROR: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         return 1
 
 

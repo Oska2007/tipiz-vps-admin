@@ -1,10 +1,12 @@
 {
   "name": "tipiz-vps-admin",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "TIPIZ VPS Video Processing Admin",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test:python": "python3 -m unittest discover -s tests -v",
+    "test": "node tests/test_worker_vtt.js && python3 -m unittest discover -s tests -v"
   },
   "keywords": [],
   "author": "",
@@ -20,5 +22,8 @@
     "form-data": "^4.0.6",
     "multer": "^2.5.0",
     "uuid": "^14.0.3"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

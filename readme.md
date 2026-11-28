@@ -1,217 +1,382 @@
-# TIPIZ VPS Admin — Video + Local AI Subtitle Build
+# TIPIZ VPS Admin — AI subtitle edition
 
-This build keeps the existing TIPIZ admin workflow and adds local AI subtitle generation, strict subtitle validation, verified R2 subtitle uploads, and queue controls.
+This project downloads a direct video URL, converts non-`264x.mp4` inputs to H.264/AAC MP4, optionally generates English and Sinhala subtitles, uploads the video and validated WebVTT subtitle files to Cloudflare R2, sends the video to Telegram (when configured), and syncs the record to the existing Cloudflare Worker API.
 
-## What changed
+## What this version does
 
-- Downloaded videos are still converted/remuxed to H.264/AAC MP4 using the existing CRF 23 / `fast` defaults.
-- While the video FFmpeg conversion is running, the worker starts audio extraction when English subtitles are missing. As soon as the audio file is ready, Faster-Whisper starts generating timestamped English subtitles while MP4 conversion continues.
-- If English subtitles already exist but Sinhala is missing, the English subtitle is translated locally to Sinhala without audio transcription.
-- If both tracks are missing, local Whisper creates English cues and the local HPLT model translates those cues to Sinhala.
-- If only Sinhala is supplied, Whisper generates the missing English track. Existing valid uploaded subtitles are not overwritten.
-- No translation API key or paid cloud translation API is used. Model files are downloaded once to `models/` and inference runs on the VPS.
-- Empty VTT files, header-only VTT files, invalid timestamps, and cue blocks without subtitle text are rejected before R2 upload.
-- R2 subtitle files are uploaded only after local validation. A `HeadObject` size check verifies uploads when the R2 key has read permission; write-only R2 credentials are allowed but will log that remote HEAD verification was skipped.
-- Queue jobs can be deleted, running jobs can be cancelled, failed jobs can be retried, and queued/history lists can be cleared.
-- Cancelled FFmpeg/Python/network subprocesses are stopped. A PM2 restart requeues an interrupted job instead of losing it.
-- Generated audio and generated subtitle temp files are cleaned. Uploaded subtitle temp files are retained for failed-job retry and deleted after success, cancellation, or manual deletion.
+- **English audio input:** uses `Systran/faster-whisper-medium.en`, with `language="en"` and `task="transcribe"`. It creates English subtitles with word-level timestamps. It does not try to translate other spoken source languages.
+- **Sinhala translation:** translates the English cue text to Sinhala with `HPLT/translate-en-si-v2.0-hplt_opus`, using CTranslate2 INT8 on CPU. Each translated cue keeps the original cue timing.
+- **Auto subtitles:** enabled by default in the panel. A manually uploaded Sinhala or English file takes priority for that language; AI generates whichever language is missing. Turn the checkbox off to use manual subtitles only.
+- **VTT validation:** SRT and VTT files are parsed and normalized into valid `WEBVTT` output before upload. Empty files, files with no cues, invalid timestamps, or empty cue text are rejected instead of silently uploading blank `.vtt` objects.
+- **R2:** video keys remain under `videos/`; subtitles remain under `subtitles/` with `_sin.vtt` and `_eng.vtt` suffixes. The sync request now also sends the Sinhala and English subtitle keys.
+- **Telegram:** the existing Bot API `sendVideo` upload is preserved. Telegram upload errors are non-fatal so they do not cancel a successful R2/database job.
+- **Queue and retries:** `data/queue.json` is saved atomically. Failed jobs retain manually uploaded subtitle files for retry; generated and normalized temporary files are cleaned up.
+- **Video conversion:** an input URL whose filename ends with `264x.mp4` is copied unchanged. Every other input is encoded to H.264/AAC MP4 with CRF 23 by default.
 
-## Subtitle decision table
-
-| Uploaded Sinhala | Uploaded English | Result |
-|---|---|---|
-| Valid | Valid | Use both uploaded tracks; no AI needed |
-| Missing/invalid | Valid | Keep English and locally translate Sinhala |
-| Valid | Missing/invalid | Keep Sinhala and locally generate English from audio |
-| Missing/invalid | Missing/invalid | Generate English from audio and translate it to Sinhala |
-
-A subtitle track that is invalid is treated as missing. If the source video has no audio stream, speech recognition cannot generate a missing track; valid uploaded tracks can still be uploaded and the job continues with an AI warning.
-
-## Models and limitations
-
-- Speech recognition: Faster-Whisper `small`, CPU INT8 by default.
-- English → Sinhala: `HPLT/translate-en-si-v2.0-hplt_opus`, converted locally to a CTranslate2 INT8 model.
-- The HPLT model is published under CC-BY-4.0. Retain attribution to HPLT when redistributing or using the model.
-- Accuracy is not guaranteed at 90% or above for every movie. Audio clarity, accents, background music, overlapping speech, names, slang, and subtitle context affect the result. Test a few episodes and review sample output before enabling fully automatic publication on the public site.
-- This is an offline runtime pipeline after the initial model download. The one-time model download requires internet access, but no paid API token.
-
-## Recommended VPS
-
-Recommended starting point: 4 vCPU and 8 GB RAM. The default Whisper `small` model and HPLT translator use CPU INT8 / low thread counts to reduce memory and CPU contention. A 2 GB VPS is not recommended: changing `WHISPER_MODEL=base` or `tiny` reduces Whisper memory only; HPLT model conversion/translation can still run out of RAM. Keep at least 3 GB of free disk space during first model setup because source and converted model files coexist in the cache.
+> **Important integration note:** this archive contains the VPS Admin project, not the separate Cloudflare Worker or the public TIPIZ player. The VPS sync request sends `subtitle_si_key`, `subtitle_en_key`, `subtitle_si`, `subtitle_en`, and `subtitles: {si, en}`. The Cloudflare Worker must preserve one of these forms in the video record, and the player must read those stored keys. The VPS can upload the VTT objects to R2, but the separate Worker/player source is required to verify the exact database column names and player-side subtitle selection.
 
 ---
 
-# Updating an existing TIPIZ VPS Admin installation
+# A. Recommended VPS size and disk
 
-> Do not overwrite your `.env`, `data/queue.json`, `temp/`, `.venv/`, or `models/`. The update commands below deliberately preserve them.
+For the English `medium.en` model and the HPLT Sinhala translator, use at least:
 
-## 1. Back up current project files
+- Ubuntu 24.04 LTS x86-64
+- 2 vCPU (4 vCPU is better for video conversion)
+- 8 GB RAM recommended
+- **12–16 GB root disk recommended**
 
-Run on your VPS:
+The `medium.en` checkpoint is about 1.53 GB on Hugging Face. The HPLT source checkpoint is about 311 MB before CTranslate2 conversion. The runtime also needs the Python environment, Node modules, OS packages, model cache metadata, and free space for temporary video files. A 6.8 GB root disk with about 2.4 GB free is too tight for a reliable setup and video jobs. Expand the AWS EBS root volume before downloading models.
+
+## Expand an AWS EBS root volume
+
+1. In AWS EC2 → Volumes, select the root EBS volume attached to the VPS and choose **Modify volume**.
+2. Increase it to at least 12 GB (16 GB gives more breathing room), then wait until the volume modification is completed/optimizing.
+3. On the VPS, identify the actual block device and partition; do not guess the device name:
 
 ```bash
-cd ~/tipiz-vps-admin
-mkdir -p ~/tipiz-admin-backup-$(date +%Y%m%d-%H%M%S)
-BACKUP_DIR=$(ls -dt ~/tipiz-admin-backup-* | head -n 1)
-cp -a server.js worker.js public readme.md package.json package-lock.json "$BACKUP_DIR"/
-echo "Backup saved to: $BACKUP_DIR"
+lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS
+findmnt -no SOURCE,FSTYPE /
+df -h /
 ```
 
-## 2. Copy the update ZIP to the VPS
+4. For a common Nitro/NVMe layout such as `/dev/nvme0n1` with root partition `/dev/nvme0n1p1`, run (replace device/partition with the ones shown by `lsblk`):
 
-First install the small archive/copy utilities if they are missing, then upload `tipiz-vps-admin-ai-update.zip` to your VPS home directory using SCP, WinSCP, or your provider's file uploader. Then run:
+```bash
+sudo growpart /dev/nvme0n1 1
+sudo resize2fs /dev/nvme0n1p1
+```
+
+For an older Xen layout such as `/dev/xvda1`, use the matching parent device and partition number, for example `sudo growpart /dev/xvda 1` then `sudo resize2fs /dev/xvda1`. Do not run either example until `lsblk` confirms the correct device. If the filesystem is XFS, use `xfs_growfs /` instead of `resize2fs`.
+
+Verify the result:
+
+```bash
+df -h /
+```
+
+---
+
+# B. Fresh Ubuntu VPS installation
+
+Run commands as the normal `ubuntu` user. Use `sudo` only where shown. Do not run PM2 as root.
+
+## 1. Update Ubuntu and install system dependencies
 
 ```bash
 sudo apt update
-sudo apt install -y unzip rsync
-cd ~
-rm -rf ~/tipiz-admin-update
-mkdir -p ~/tipiz-admin-update
-unzip -o ~/tipiz-vps-admin-ai-update.zip -d ~/tipiz-admin-update
-
-rsync -av \
-  --exclude='.env' \
-  --exclude='node_modules/' \
-  --exclude='.venv/' \
-  --exclude='models/' \
-  --exclude='data/' \
-  --exclude='temp/' \
-  ~/tipiz-admin-update/tipiz-vps-admin-main/ \
-  ~/tipiz-vps-admin/
+sudo apt upgrade -y
+sudo apt install -y git curl ca-certificates build-essential ffmpeg python3 python3-venv python3-pip
 ```
 
-If the ZIP was given a different name, change only the ZIP filename in the `unzip` command.
+Check the versions:
 
-## 3. Install/update Node dependencies
+```bash
+node --version || true
+python3 --version
+ffmpeg -version | head -1
+ffprobe -version | head -1
+```
+
+## 2. Install Node.js 22 and PM2
+
+```bash
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install -y nodejs
+sudo npm install -g pm2
+
+node --version
+npm --version
+pm2 --version
+```
+
+## 3. Clone the GitHub repository
+
+```bash
+git clone https://github.com/Oska2007/tipiz-vps-admin.git
+cd ~/tipiz-vps-admin
+```
+
+If Git asks for credentials, authenticate using your GitHub method. Do not put GitHub tokens into this README or `.env`.
+
+## 4. Install Node.js dependencies
 
 ```bash
 cd ~/tipiz-vps-admin
-npm install
+npm ci
 ```
 
-## 4. Install local AI dependencies and download models
-
-```bash
-sudo apt update
-sudo apt install -y python3 python3-venv ffmpeg
-cd ~/tipiz-vps-admin
-chmod +x install-ai.sh
-./install-ai.sh
-```
-
-The setup downloads the Faster-Whisper model and HPLT English-to-Sinhala model, then converts HPLT to CPU INT8. This step needs internet access and may take time. It is a one-time setup unless you delete `models/`.
-
-## 5. Add AI settings to your existing `.env`
-
-Do not replace your current `.env` because it contains your login, R2, Cloudflare, and Telegram secrets. Open it:
+## 5. Create the Python virtual environment and install AI dependencies
 
 ```bash
 cd ~/tipiz-vps-admin
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install --no-cache-dir -r requirements.txt
+deactivate
+```
+
+No CUDA/GPU packages are required. This setup uses CPU INT8 inference.
+
+## 6. Create `.env`
+
+```bash
+cd ~/tipiz-vps-admin
+cp .env.example .env
+openssl rand -hex 32
 nano .env
 ```
 
-Add these lines if they are not already present:
+Paste the generated random value into `SESSION_SECRET`, and replace all placeholders with your actual values.
 
-```ini
-AI_SUBTITLES_ENABLED=true
-WHISPER_MODEL=small
-WHISPER_COMPUTE_TYPE=int8
-WHISPER_CPU_THREADS=1
-WHISPER_BEAM_SIZE=5
-TRANSLATION_REPO=HPLT/translate-en-si-v2.0-hplt_opus
-TRANSLATION_CPU_THREADS=1
-TRANSLATION_NUM_BEAMS=4
-TRANSLATION_BATCH_SIZE=4
-TRANSLATION_MAX_DECODING_LENGTH=256
-X264_PRESET=fast
-X264_CRF=23
-VIDEO_THREADS=1
-```
+Required values:
 
-Save with `Ctrl+O`, Enter, then `Ctrl+X`.
+- `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `SESSION_SECRET`
+- `CF_API_URL`, `CF_VPS_API_KEY`
+- `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`
 
-## 6. Restart PM2
+Telegram values are optional. The panel and R2 video/subtitle uploads can run without Telegram, but Telegram upload is skipped unless `TG_BOT_TOKEN` and `TG_CHAT_ID` are set.
+
+For HTTPS through Cloudflare, set `COOKIE_SECURE=true`. For direct HTTP testing by IP address, set `COOKIE_SECURE=false`. Keep the admin port restricted in the AWS Security Group; do not expose the Telegram local API port publicly.
+
+## 7. Download and validate AI models
+
+This step downloads the English `medium.en` checkpoint and the HPLT EN→SI translator, then converts HPLT to CTranslate2 INT8.
 
 ```bash
 cd ~/tipiz-vps-admin
-sudo pm2 restart tipiz-admin --update-env
-sudo pm2 save
+source .venv/bin/activate
+python subtitle_ai.py download-models
+python subtitle_ai.py check
+deactivate
 ```
 
-## 7. Verify installation
+The model download can use a significant amount of disk space and time. Do not start a production queue job until this step finishes successfully.
+
+## 8. Create runtime folders and check permissions
 
 ```bash
 cd ~/tipiz-vps-admin
-.venv/bin/python -c "import faster_whisper, ctranslate2, sentencepiece; print('AI libraries OK')"
+mkdir -p data temp models
+[ -f data/queue.json ] || printf '[]\n' > data/queue.json
+chmod 700 .env
+chmod 700 data temp
+```
+
+Do not put `.env`, model weights, `temp/`, or `data/queue.json` into GitHub.
+
+## 9. Optional: enable Telegram uploads above the standard Bot API upload limit
+
+The project defaults to `http://127.0.0.1:8081`, which is intended for a local Bot API server. Telegram's local mode supports uploads up to 2000 MB; it requires your own `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` and the server must run with `--local`. The upstream project documents these requirements in its README: https://github.com/tdlib/telegram-bot-api#usage.
+
+For a convenient Docker deployment, one community-maintained image built from the upstream Telegram Bot API source is `ghcr.io/jasonsecurity/telegram-bot-api`. Review that image's source and choose/pin a release you trust before production use. Create a dedicated environment file (do not pass your full TIPIZ `.env` into the container):
+
+```bash
+sudo apt install -y docker.io
+sudo systemctl enable --now docker
+mkdir -p "$HOME/telegram-bot-api-data"
+mkdir -p "$HOME/telegram-bot-api"
+nano "$HOME/telegram-bot-api/.env"
+```
+
+Put only these two values in that file, then save it:
+
+```env
+TELEGRAM_API_ID=your_api_id
+TELEGRAM_API_HASH=your_api_hash
+```
+
+Protect the file and start the local server:
+
+```bash
+chmod 600 "$HOME/telegram-bot-api/.env"
+sudo docker run -d \
+  --name telegram-bot-api \
+  --restart unless-stopped \
+  -p 127.0.0.1:8081:8081 \
+  --env-file "$HOME/telegram-bot-api/.env" \
+  -v "$HOME/telegram-bot-api-data:/var/lib/telegram-bot-api" \
+  ghcr.io/jasonsecurity/telegram-bot-api:latest
+```
+
+Check it:
+
+```bash
+sudo docker ps
+sudo docker logs --tail 80 telegram-bot-api
+curl -sS http://127.0.0.1:8081/ || true
+```
+
+The published port is bound to loopback only. Do not open port 8081 in the AWS Security Group or UFW. The upstream Telegram docs also say that before moving a bot from Telegram's hosted Bot API to a local server, call `logOut` on the hosted API first. If you do not use a local Bot API server, set `TG_API_BASE_URL=https://api.telegram.org`; the hosted API has a much lower upload limit than local mode, so large video uploads may be skipped/fail. Telegram upload errors remain non-fatal to the R2 job.
+
+## 10. Start TIPIZ Admin with PM2
+
+```bash
+cd ~/tipiz-vps-admin
 node --check server.js
 node --check worker.js
-sudo pm2 logs tipiz-admin --lines 80
+source .venv/bin/activate
+python -m py_compile subtitle_ai.py
+deactivate
+
+pm2 start server.js --name tipiz-admin
+pm2 save
+pm2 startup
 ```
 
-The startup log should include:
-
-```text
-TIPIZ VPS Admin listening on port 3000
-Automatic local AI subtitles: ON
-```
-
-## Queue controls in the admin page
-
-- `Delete from queue`: removes a waiting job and its uploaded temp subtitle files.
-- `Cancel job`: terminates the active FFmpeg, AI, and network processes.
-- `Retry`: requeues a failed job. Existing uploaded subtitle files are reused when available; missing tracks can be generated by AI.
-- `Remove from history`: deletes a completed/failed/cancelled queue record.
-- `Delete all queued jobs`: clears all waiting jobs.
-- `Clear completed / failed / cancelled history`: clears terminal queue records without touching active jobs. It does not delete the associated video/subtitle objects already stored in R2.
-
-## Useful commands
+PM2 prints one `sudo ...` startup command. Copy and run the exact command it prints, then run:
 
 ```bash
-# Admin logs
-sudo pm2 logs tipiz-admin
-
-# Restart after .env/code changes
-sudo pm2 restart tipiz-admin --update-env
-
-# Current CPU/RAM state
-htop
-free -h
-mpstat -P ALL 1 5
-
-# Disk usage
- df -h
- du -sh models .venv temp data 2>/dev/null
-
-# Check services
-sudo pm2 status
-ss -lntp | grep 3000
-
-# Check the local AI Python environment
-.venv/bin/python subtitle_ai.py --help
+pm2 save
+pm2 status
+pm2 logs tipiz-admin --lines 80
 ```
 
-## Troubleshooting
+## 11. Open panel access
 
-**AI subtitle warning: Python executable not found**
+Allow port 3000 only from your trusted IP address in the AWS EC2 Security Group. If using UFW:
 
-Run `./install-ai.sh` and restart PM2. The Node worker automatically selects `.venv/bin/python` when it exists.
+```bash
+sudo ufw allow from YOUR_PUBLIC_IP to any port 3000 proto tcp
+sudo ufw status
+```
 
-**Model download/conversion fails**
+Replace `YOUR_PUBLIC_IP` with your real public IP. Do not use `0.0.0.0/0` unless you deliberately accept exposing the login page to the entire internet. Cloudflare reverse proxying alone does not automatically open the EC2 Security Group.
 
-Check internet connectivity, free disk space (`df -h`), and the PM2/server logs. Run `./install-ai.sh` again; already downloaded model files are cached.
+Open:
 
-**AI takes too much CPU**
+```text
+http://YOUR_VPS_PUBLIC_IP:3000
+```
 
-Keep `WHISPER_CPU_THREADS=1` and `TRANSLATION_CPU_THREADS=1`. On a small VPS use `WHISPER_MODEL=base` or `tiny`; then run the download command again with that environment setting or restart the install script after exporting it.
+or your HTTPS Cloudflare-proxied admin hostname if you have configured the proxy/tunnel and TLS correctly.
 
-**VTT is skipped**
+---
 
-The validator requires at least one well-formed timestamped cue with non-empty text. A `WEBVTT` header alone is not a subtitle. This prevents empty VTT objects being uploaded to R2.
+# C. Updating an existing VPS without losing settings or queue
 
-**R2 HEAD verification warning**
+Do this only when no video is currently processing. First check:
 
-A successful PUT is retained. The warning means the R2 token may not have object-read permission for HEAD checks. Grant object read permission to the R2 token if you want remote size verification; local VTT validation still blocks empty files.
+```bash
+pm2 status
+pgrep -af 'ffmpeg|subtitle_ai.py' || true
+```
 
-**Temporarily disable AI**
+When the queue is idle, make backups and update the source. This does not overwrite `.env`, `data/queue.json`, or model files:
 
-Set `AI_SUBTITLES_ENABLED=false` in `.env`, then run `sudo pm2 restart tipiz-admin --update-env`. Uploaded valid subtitle files will still be converted and uploaded.
+```bash
+cd ~/tipiz-vps-admin
+mkdir -p ~/tipiz-backups
+cp -a .env ~/tipiz-backups/.env.$(date +%Y%m%d-%H%M%S)
+cp -a data/queue.json ~/tipiz-backups/queue.$(date +%Y%m%d-%H%M%S).json 2>/dev/null || true
+pm2 stop tipiz-admin
+
+git status --short
+git pull --ff-only
+npm ci
+source .venv/bin/activate
+python -m pip install --no-cache-dir -r requirements.txt
+python -m py_compile subtitle_ai.py
+deactivate
+node --check server.js
+node --check worker.js
+pm2 restart tipiz-admin --update-env
+pm2 save
+```
+
+If you replaced the code manually rather than pulling from GitHub, keep the same `.env`, `data/queue.json`, `.venv`, and model folders. Do not run `git clean -fdx` or `rm -rf temp/*` on a live queue.
+
+---
+
+# D. How subtitles work
+
+1. The downloaded video is checked with `ffprobe`.
+2. If the source URL filename ends with `264x.mp4`, the downloaded file is copied without re-encoding. Every other source is encoded as H.264 (`libx264`, CRF 23 by default), AAC audio, and MP4 fast-start.
+3. If AI subtitles are enabled and either language was not manually uploaded, the worker invokes `subtitle_ai.py`.
+4. Whisper `medium.en` transcribes English audio and builds word-timed English SRT cues. The code explicitly uses `language="en"` and `task="transcribe"`.
+5. HPLT EN→SI translates the English cue text to Sinhala. Cue start/end times are carried across unchanged.
+6. Both subtitle files are normalized and validated as WebVTT. A missing cue, blank cue text, invalid timestamp, or empty file stops the job before the upload.
+7. The MP4 and available VTT files are uploaded to R2. The video and subtitle keys are then sent to the Cloudflare Worker sync endpoint.
+8. Telegram upload is attempted if configured. A Telegram error is recorded but does not prevent R2/database completion.
+9. Successful jobs clean their video and subtitle temp files. Failed jobs clean generated media but keep manually uploaded subtitle files so Retry can reuse them.
+
+### R2 subtitle object names
+
+For a video ID such as `VIDEO_UUID`:
+
+```text
+videos/VIDEO_UUID.mp4
+subtitles/VIDEO_UUID_sin.vtt
+subtitles/VIDEO_UUID_eng.vtt
+```
+
+If you want the public player to load subtitles, the Cloudflare Worker must store these R2 object keys against the video record and the player must request the matching object. This VPS repository cannot alter a separate Worker or the player's code.
+
+---
+
+# E. Useful commands
+
+```bash
+# App status and logs
+pm2 status
+pm2 logs tipiz-admin --lines 100
+
+# Restart after a code or .env update
+pm2 restart tipiz-admin --update-env
+pm2 save
+
+# Python AI module / model readiness
+cd ~/tipiz-vps-admin
+source .venv/bin/activate
+python subtitle_ai.py check
+deactivate
+
+# CPU and memory
+sudo apt install -y sysstat htop
+mpstat -P ALL 1
+free -h
+htop
+
+# Disk and project sizes
+df -h /
+du -xhd1 ~/tipiz-vps-admin 2>/dev/null | sort -h
+sudo du -xhd1 /var 2>/dev/null | sort -h
+
+# Telegram Bot API
+sudo docker ps
+sudo docker logs --tail 100 telegram-bot-api
+
+# Check whether active media processes are running
+pgrep -af 'ffmpeg|subtitle_ai.py' || true
+```
+
+## Queue and temp-file safety
+
+- `data/queue.json` is the persistent queue. Do not delete or overwrite it unless you intend to discard queued/history records.
+- `temp/` contains active downloads, conversions, uploaded manual subtitles, and temporary VTT outputs. Do not clear it while jobs are queued or processing.
+- A failed job may retain manually uploaded subtitle files for Retry. Delete that job from the panel if you no longer need the retry source files.
+- The app automatically cleans temporary video files after a job completes or fails. It preserves the manual subtitle source only for failed jobs.
+
+## Common failures
+
+**`SESSION_SECRET is missing or too short`**  
+Set `SESSION_SECRET` to a random value at least 32 characters long, then restart PM2.
+
+**`Python virtual environment is missing`**  
+Run the Python venv installation steps in section B.5.
+
+**`Whisper download is incomplete`**  
+Check free disk space and internet access, then re-run `python subtitle_ai.py download-models`. The download is resumable through Hugging Face's cache/local-dir logic.
+
+**`No valid subtitle cues found` / `Subtitle file is empty`**  
+The uploaded SRT/VTT has no usable cues or blank cue text. Replace it with a valid subtitle or turn on AI generation for that missing language.
+
+**R2 credential or upload error**  
+Check all four R2 variables, bucket permissions, account endpoint, and system clock. Do not remove R2 upload code to work around it.
+
+**Telegram fails but job completes**  
+Check `TG_BOT_TOKEN`, `TG_CHAT_ID`, `TG_API_BASE_URL`, and the local Bot API container. Telegram is deliberately non-fatal; R2 and database sync are independent.
+
+**Subtitle files exist in R2 but the player does not show them**  
+Check that the Cloudflare Worker `/api/vps/sync` route persists `subtitle_si_key` and `subtitle_en_key` (or the grouped `subtitles` object) and that the player reads those exact keys. The separate Worker/player source is needed to make that end-to-end mapping exact.
