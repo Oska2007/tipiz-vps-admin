@@ -12,7 +12,6 @@ const { processVideo } = require('./worker');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
-app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS || 1));
 
 const DATA_DIR = path.join(__dirname, 'data');
 const TEMP_DIR = path.join(__dirname, 'temp');
@@ -24,21 +23,17 @@ for (const dir of [DATA_DIR, TEMP_DIR]) {
 
 function loadQueue() {
     try {
-        const parsed = JSON.parse(fs.readFileSync(QUEUE_FILE, 'utf8'));
-        if (!Array.isArray(parsed)) {
-            throw new Error('Queue root must be a JSON array.');
+        const data = JSON.parse(
+            fs.readFileSync(QUEUE_FILE, 'utf8')
+        );
+
+        return Array.isArray(data) ? data : [];
+
+    } catch (e) {
+        if (e.code !== 'ENOENT') {
+            console.error('Queue file error:', e.message);
         }
-        return parsed;
-    } catch (error) {
-        if (error.code === 'ENOENT') return [];
-        console.error('Queue file could not be read; preserving it before starting an empty queue:', error.message);
-        const backup = `${QUEUE_FILE}.corrupt-${Date.now()}.bak`;
-        try {
-            fs.copyFileSync(QUEUE_FILE, backup);
-            console.error(`Original queue preserved at ${backup}`);
-        } catch (copyError) {
-            console.error('Could not back up invalid queue file:', copyError.message);
-        }
+
         return [];
     }
 }
@@ -56,63 +51,51 @@ for (const job of jobs) {
 
 function saveQueue() {
     const temp = `${QUEUE_FILE}.tmp`;
-    let fd;
-    try {
-        fd = fs.openSync(temp, 'w', 0o600);
-        fs.writeFileSync(fd, JSON.stringify(jobs, null, 2), 'utf8');
-        fs.fsyncSync(fd);
-        fs.closeSync(fd);
-        fd = null;
-        fs.renameSync(temp, QUEUE_FILE);
-    } catch (error) {
-        if (fd !== undefined && fd !== null) {
-            try { fs.closeSync(fd); } catch (_) {}
-        }
-        try { fs.rmSync(temp, { force: true }); } catch (_) {}
-        throw error;
-    }
+
+    fs.writeFileSync(
+        temp,
+        JSON.stringify(jobs, null, 2)
+    );
+
+    fs.renameSync(temp, QUEUE_FILE);
 }
 
 saveQueue();
 
-const MAX_SUBTITLE_SIZE = Number(process.env.MAX_SUBTITLE_SIZE_BYTES || (50 * 1024 * 1024));
-
 const upload = multer({
     storage: multer.diskStorage({
+
         destination: TEMP_DIR,
+
         filename: (req, file, cb) => {
-            const ext = path.extname(file.originalname || '').toLowerCase();
+            const ext = path.extname(
+                file.originalname
+            ).toLowerCase();
+
             if (!['.srt', '.vtt'].includes(ext)) {
-                return cb(Object.assign(new Error('Subtitle files must be .srt or .vtt.'), { status: 400 }));
+                return cb(
+                    Object.assign(
+                        new Error(
+                            'Subtitle files must be .srt or .vtt.'
+                        ),
+                        { status: 400 }
+                    )
+                );
             }
+
             cb(null, `${randomUUID()}${ext}`);
         }
+
     }),
+
     limits: {
         files: 20,
-        fields: 10,
-        parts: 35,
-        fileSize: MAX_SUBTITLE_SIZE,
-        fieldSize: 2 * 1024 * 1024
+        fields: 30
     }
 });
 
-function removeUploadedFiles(files) {
-    for (const file of files || []) {
-        if (file?.path && fs.existsSync(file.path)) {
-            try { fs.rmSync(file.path, { force: true }); } catch (error) {
-                console.error(`Could not remove rejected upload ${file.path}:`, error.message);
-            }
-        }
-    }
-}
-
-if (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32) {
-    console.error('SESSION_SECRET is missing or too short. Set a random secret of at least 32 characters in .env.');
-    process.exit(1);
-}
-if (!process.env.ADMIN_USERNAME || !process.env.ADMIN_PASSWORD) {
-    console.error('ADMIN_USERNAME and ADMIN_PASSWORD must be configured in .env.');
+if (!process.env.SESSION_SECRET) {
+    console.error('SESSION_SECRET is missing from .env.');
     process.exit(1);
 }
 
@@ -282,7 +265,11 @@ async function runQueue() {
                     )
                     : null;
 
-                if (stage === lastStage && now - lastWriteAt < 1500) {
+                if (
+                    stage === lastStage &&
+                    now - lastWriteAt < 1000 &&
+                    extra.detail === undefined
+                ) {
                     return;
                 }
 
@@ -372,91 +359,116 @@ async function runQueue() {
 // ADD VIDEO BATCH
 // ========================================
 
-app.post('/api/process-batch', upload.any(), (req, res, next) => {
-    const uploaded = req.files || [];
-    try {
+app.post(
+    '/api/process-batch',
+    upload.any(),
+    (req, res) => {
+
         let titles;
         let urls;
-        let autoSubtitles;
+
         try {
-            titles = JSON.parse(req.body.titles || '[]');
-            urls = JSON.parse(req.body.urls || '[]');
-            autoSubtitles = req.body.autoSubtitles === undefined
-                ? titles.map(() => true)
-                : JSON.parse(req.body.autoSubtitles);
+
+            titles = JSON.parse(req.body.titles);
+            urls = JSON.parse(req.body.urls);
+
         } catch {
-            removeUploadedFiles(uploaded);
-            return res.status(400).json({ ok: false, error: 'Invalid batch form data.' });
+
+            return res.status(400).json({
+                ok: false,
+                error: 'Invalid batch data.'
+            });
+
         }
 
-        if (!Array.isArray(titles) || !Array.isArray(urls) || !Array.isArray(autoSubtitles) ||
-            titles.length < 1 || titles.length > 10 || titles.length !== urls.length || titles.length !== autoSubtitles.length) {
-            removeUploadedFiles(uploaded);
-            return res.status(400).json({ ok: false, error: 'A batch must contain 1-10 matching titles, URLs and subtitle settings.' });
+        if (
+            !Array.isArray(titles) ||
+            !Array.isArray(urls) ||
+            titles.length < 1 ||
+            titles.length > 10 ||
+            titles.length !== urls.length
+        ) {
+
+            return res.status(400).json({
+                ok: false,
+                error: 'A batch must contain 1-10 matching titles and URLs.'
+            });
+
         }
 
         for (let i = 0; i < titles.length; i++) {
-            if (typeof titles[i] !== 'string' || !titles[i].trim() || titles[i].trim().length > 300 ||
-                typeof urls[i] !== 'string' || !/^https?:\/\//i.test(urls[i]) ||
-                typeof autoSubtitles[i] !== 'boolean') {
-                removeUploadedFiles(uploaded);
-                return res.status(400).json({ ok: false, error: `Invalid title, URL or AI subtitle setting in row ${i + 1}.` });
+
+            if (
+                typeof titles[i] !== 'string' ||
+                !titles[i].trim() ||
+                titles[i].length > 300 ||
+                typeof urls[i] !== 'string' ||
+                !/^https?:\/\//i.test(urls[i])
+            ) {
+
+                return res.status(400).json({
+                    ok: false,
+                    error: 'Every job needs a title and valid HTTP/HTTPS URL.'
+                });
+
             }
+
         }
 
-        const filesMap = new Map();
-        for (const file of uploaded) {
-            const match = file.fieldname.match(/^(sub1|sub2)_(\d+)$/);
-            if (!match) {
-                removeUploadedFiles(uploaded);
-                return res.status(400).json({ ok: false, error: `Unexpected subtitle upload field: ${file.fieldname}` });
-            }
-            const index = Number(match[2]);
-            if (index >= titles.length) {
-                removeUploadedFiles(uploaded);
-                return res.status(400).json({ ok: false, error: 'Subtitle upload does not match a video row.' });
-            }
-            if (filesMap.has(file.fieldname)) {
-                removeUploadedFiles(uploaded);
-                return res.status(400).json({ ok: false, error: `Duplicate subtitle upload: ${file.fieldname}` });
-            }
-            filesMap.set(file.fieldname, file.path);
+        const filesMap = {};
+
+        for (const file of (req.files || [])) {
+            filesMap[file.fieldname] = file.path;
         }
 
-        const now = new Date().toISOString();
         const added = [];
-        const newJobs = titles.map((title, i) => ({
-            id: randomUUID(),
-            title: title.trim(),
-            url: urls[i].trim(),
-            subtitle1: filesMap.get(`sub1_${i}`) || null,
-            subtitle2: filesMap.get(`sub2_${i}`) || null,
-            autoSubtitles: autoSubtitles[i],
-            status: 'queued',
-            stage: 'Waiting in queue',
-            progress: 0,
-            createdAt: now,
-            updatedAt: now,
-            error: null
-        }));
-        jobs.push(...newJobs);
-        for (const job of newJobs) added.push(job.id);
-        try {
-            saveQueue();
-        } catch (saveError) {
-            const newIds = new Set(added);
-            jobs = jobs.filter((job) => !newIds.has(job.id));
-            removeUploadedFiles(uploaded);
-            throw saveError;
+
+        for (let i = 0; i < titles.length; i++) {
+
+            const job = {
+
+                id: randomUUID(),
+
+                title: titles[i].trim(),
+
+                url: urls[i],
+
+                subtitle1: filesMap[`sub1_${i}`] || null,
+
+                subtitle2: filesMap[`sub2_${i}`] || null,
+
+                status: 'queued',
+
+                stage: 'Waiting in queue',
+
+                progress: 0,
+
+                createdAt: new Date().toISOString(),
+
+                updatedAt: new Date().toISOString(),
+
+                error: null
+
+            };
+
+            jobs.push(job);
+
+            added.push(job.id);
+
         }
 
-        res.json({ ok: true, message: `${added.length} job(s) added to queue.`, ids: added });
+        saveQueue();
+
+        res.json({
+            ok: true,
+            message: `${added.length} job(s) added to queue.`,
+            ids: added
+        });
+
         setImmediate(runQueue);
-    } catch (error) {
-        removeUploadedFiles(uploaded);
-        next(error);
+
     }
-});
+);
 
 // ========================================
 // QUEUE STATUS
@@ -743,11 +755,9 @@ app.use((err, req, res, next) => {
             ok: false,
 
             error:
-                err.code === 'LIMIT_FILE_SIZE'
-                    ? `Subtitle file exceeds the ${Math.round(MAX_SUBTITLE_SIZE / (1024 * 1024))} MB limit.`
-                    : err.code === 'LIMIT_UNEXPECTED_FILE'
-                        ? 'Invalid upload field.'
-                        : err.message || 'Unexpected server error.'
+                err.code === 'LIMIT_UNEXPECTED_FILE'
+                    ? 'Invalid upload field.'
+                    : err.message || 'Unexpected server error.'
 
         });
 

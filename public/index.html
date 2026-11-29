@@ -101,7 +101,7 @@
       .job-row {
         display: grid;
 
-        grid-template-columns: 1.1fr 1.5fr 1fr 1fr 1.35fr auto;
+        grid-template-columns: 1.1fr 1.5fr 1fr 1fr auto;
 
         gap: 10px;
 
@@ -433,9 +433,8 @@
         <h2>Batch Video Processing</h2>
 
         <p class="sub">
-          Add up to 10 video links per batch. Jobs run one at a time and the
-          queue survives server restarts. Automatic subtitles use Whisper medium.en
-          for English audio and HPLT EN → SI for Sinhala translation.
+          Add up to 10 video links per batch. Jobs are processed one at a time.
+          Queue survives server restarts.
         </p>
 
         <div id="rows-container"></div>
@@ -454,11 +453,9 @@
         </button>
 
         <p class="hint">
-          AI subtitle generation is enabled by default. It creates English and
-          Sinhala subtitles from English audio. Uploaded subtitles override the
-          matching language; AI generates any missing language. Turn it off to
-          upload manual subtitles only. Download, FFmpeg, R2, Telegram and AI
-          progress are displayed here.
+          Download, FFmpeg, R2 and Telegram progress are displayed here. If the
+          source does not provide its file size, download progress is shown as
+          indeterminate.
         </p>
       </section>
 
@@ -547,14 +544,6 @@
 
         </div>
 
-        <div class="field">
-            <label>Automatic AI subtitles</label>
-            <label style="display:flex;align-items:center;gap:8px;color:#edf3ff;font-size:12px;margin:0">
-                <input type="checkbox" id="auto-${id}" checked style="width:auto;margin:0">
-                Generate missing EN + SI
-            </label>
-        </div>
-
         <button
             class="btn remove"
             type="button"
@@ -593,7 +582,6 @@
 
         const titles = [];
         const urls = [];
-        const autoSubtitles = [];
 
         const fd = new FormData();
 
@@ -607,7 +595,6 @@
           const s1 = document.getElementById(`sub1-${id}`).files[0];
 
           const s2 = document.getElementById(`sub2-${id}`).files[0];
-          const auto = document.getElementById(`auto-${id}`).checked;
 
           if (!title && !url && !s1 && !s2) {
             continue;
@@ -625,7 +612,6 @@
 
           titles.push(title);
           urls.push(url);
-          autoSubtitles.push(auto);
 
           if (s1) {
             fd.append(`sub1_${index}`, s1);
@@ -647,7 +633,6 @@
         fd.append("titles", JSON.stringify(titles));
 
         fd.append("urls", JSON.stringify(urls));
-        fd.append("autoSubtitles", JSON.stringify(autoSubtitles));
 
         btn.disabled = true;
 

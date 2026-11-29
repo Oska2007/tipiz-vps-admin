@@ -1,13 +1,5 @@
 node_modules/
-.venv/
 .env
-.env.*
-!.env.example
-models/
 temp/
-__pycache__/
-*.py[cod]
-*.log
-data/queue.json
-data/queue.json.*
-data/*.bak
+*.mp4
+*.mkv
