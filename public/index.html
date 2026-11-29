@@ -274,6 +274,12 @@
         color: #ffabb9;
       }
 
+      .badge.cancelling,
+      .badge.cancelled {
+        background: #493b4f;
+        color: #e3c5ff;
+      }
+
       .badge.queued {
         background: #55411d;
         color: #ffdb91;
@@ -745,7 +751,17 @@
 
         let buttons = "";
 
-        if (j.status === "failed") {
+        if (j.status === "queued" || j.status === "processing") {
+          buttons = `
+            <div class="actions">
+              <button class="btn smallbtn danger" onclick="deleteJob('${esc(j.id)}')">
+                ${j.status === "processing" ? "Cancel job" : "Remove from queue"}
+              </button>
+            </div>
+          `;
+        } else if (j.status === "cancelling") {
+          buttons = `<div class="actions"><span class="stage">Cancelling…</span></div>`;
+        } else if (j.status === "failed") {
           buttons = `
 
             <div class="actions">
@@ -782,6 +798,8 @@
             </div>
 
         `;
+        } else if (j.status === "cancelled") {
+          buttons = `<div class="actions"><button class="btn smallbtn danger" onclick="deleteJob('${esc(j.id)}')">Remove</button></div>`;
         }
 
         return `
@@ -868,6 +886,7 @@
             processing: 0,
             completed: 0,
             failed: 0,
+            cancelled: 0,
           };
 
           jobs.forEach((j) => {
@@ -887,11 +906,13 @@
             .join("");
 
           const active = jobs.filter((j) =>
-            ["processing", "queued"].includes(j.status),
+            ["processing", "queued", "cancelling"].includes(j.status),
           );
 
           const history = jobs
-            .filter((j) => ["failed", "completed"].includes(j.status))
+            .filter((j) =>
+              ["failed", "completed", "cancelled"].includes(j.status),
+            )
             .reverse();
 
           const ordered = [...active, ...history];
@@ -931,7 +952,7 @@
       // ========================================
 
       async function deleteJob(id) {
-        if (!confirm("Remove this job from history?")) {
+        if (!confirm("Cancel/remove this job? Active jobs will be stopped.")) {
           return;
         }
 
@@ -946,7 +967,7 @@
             throw new Error(d.error);
           }
 
-          fetchStatus();
+          await fetchStatus();
         } catch (e) {
           alert(e.message);
         }

@@ -41,7 +41,12 @@ function loadQueue() {
 let jobs = loadQueue();
 
 for (const job of jobs) {
-    if (job.status === 'processing') {
+    if (job.status === 'cancelling') {
+        job.status = 'cancelled';
+        job.stage = 'Cancelled during server restart';
+        job.progress = null;
+        job.cancelledAt = new Date().toISOString();
+    } else if (job.status === 'processing') {
         job.status = 'queued';
         job.stage = 'Waiting after server restart';
         job.progress = 0;
@@ -187,6 +192,7 @@ app.use(express.static(
 // ========================================
 
 let workerRunning = false;
+const activeControllers = new Map();
 
 const MAX_HISTORY = 100;
 
@@ -239,6 +245,9 @@ async function runQueue() {
 
             if (!job) break;
 
+            const controller = new AbortController();
+            activeControllers.set(job.id, controller);
+
             updateJob(job.id, {
                 status: 'processing',
                 stage: 'Starting',
@@ -288,8 +297,11 @@ async function runQueue() {
 
                 await processVideo({
                     ...job,
+                    signal: controller.signal,
                     updateStatus: report
                 });
+
+                if (controller.signal.aborted) throw new Error('Job cancelled');
 
                 updateJob(job.id, {
                     status: 'completed',
@@ -300,26 +312,18 @@ async function runQueue() {
                 });
 
             } catch (err) {
-
-                console.error(
-                    `Job ${job.id} failed:`,
-                    err
-                );
-
-                updateJob(job.id, {
-                    status: 'failed',
-                    stage: 'Failed',
-                    progress: null,
-                    error: String(
-                        err.message || err
-                    ).slice(0, 1500),
-                    failedAt: new Date().toISOString()
-                });
-
+                if (controller.signal.aborted || /cancelled|canceled|abort/i.test(String(err.message || err))) {
+                    updateJob(job.id, { status: 'cancelled', stage: 'Cancelled', progress: null, error: null, cancelledAt: new Date().toISOString() });
+                } else {
+                    console.error(`Job ${job.id} failed:`, err);
+                    updateJob(job.id, { status: 'failed', stage: 'Failed', progress: null, error: String(err.message || err).slice(0, 1500), failedAt: new Date().toISOString() });
+                }
+            } finally {
+                activeControllers.delete(job.id);
             }
 
             const finished = jobs.filter(j =>
-                ['completed', 'failed'].includes(j.status)
+                ['completed', 'failed', 'cancelled'].includes(j.status)
             );
 
             if (finished.length > MAX_HISTORY) {
@@ -419,6 +423,26 @@ app.post(
 
         for (const file of (req.files || [])) {
             filesMap[file.fieldname] = file.path;
+        }
+
+        // Reject empty/broken subtitle uploads before spending time converting the video.
+        for (const [field, filePath] of Object.entries(filesMap)) {
+            try {
+                const stat = fs.statSync(filePath);
+                const text = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '').trim();
+                const lines = text.split(/\r?\n/);
+                const hasCue = lines.some((line, idx) =>
+                    /\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3}\s*-->/.test(line) &&
+                    lines.slice(idx + 1, idx + 5).some(next => next.trim() && !/^\d+$/.test(next.trim()))
+                );
+                if (!stat.size || !hasCue) {
+                    for (const f of (req.files || [])) { try { fs.unlinkSync(f.path); } catch (_) {} }
+                    return res.status(400).json({ ok: false, error: `${field}: subtitle file is empty or has no valid timestamp/text cues. Please check the .srt/.vtt file.` });
+                }
+            } catch (e) {
+                for (const f of (req.files || [])) { try { fs.unlinkSync(f.path); } catch (_) {} }
+                return res.status(400).json({ ok: false, error: `Could not read subtitle file (${field}).` });
+            }
         }
 
         const added = [];
@@ -540,54 +564,44 @@ app.post('/api/jobs/:id/retry', (req, res) => {
 
 });
 
+function cleanupJobSubtitleFiles(job) {
+    for (const file of [job.subtitle1, job.subtitle2]) {
+        if (file && fs.existsSync(file)) {
+            try { fs.unlinkSync(file); } catch (e) { console.warn('Subtitle cleanup:', e.message); }
+        }
+    }
+}
+
 // ========================================
 // DELETE HISTORY JOB
 // ========================================
 
 app.delete('/api/jobs/:id', (req, res) => {
+    const index = jobs.findIndex(j => j.id === req.params.id);
+    if (index < 0) return res.status(404).json({ ok: false, error: 'Job not found.' });
 
-    const index = jobs.findIndex(
-        j => j.id === req.params.id
-    );
-
-    if (index < 0) {
-        return res.status(404).json({
-            ok: false,
-            error: 'Job not found.'
-        });
+    const job = jobs[index];
+    if (job.status === 'processing') {
+        const controller = activeControllers.get(job.id);
+        if (!controller) return res.status(409).json({ ok: false, error: 'Job is stopping; try again shortly.' });
+        updateJob(job.id, { status: 'cancelling', stage: 'Cancelling…', detail: 'Stopping current operation' });
+        controller.abort();
+        return res.json({ ok: true, cancelling: true });
     }
 
-    if (
-        jobs[index].status === 'processing' ||
-        jobs[index].status === 'queued'
-    ) {
-        return res.status(409).json({
-            ok: false,
-            error: 'Cannot delete a queued or processing job.'
-        });
-    }
-
-    const removed = jobs.splice(index, 1)[0];
-
-    for (const file of [
-        removed.subtitle1,
-        removed.subtitle2
-    ]) {
-
-        if (file && fs.existsSync(file)) {
-
-            try {
-                fs.unlinkSync(file);
-            } catch (_) {}
-
+    if (job.status === 'queued' || job.status === 'cancelling') {
+        if (job.status === 'queued') {
+            jobs.splice(index, 1);
+            cleanupJobSubtitleFiles(job);
+            saveQueue();
         }
-
+        return res.json({ ok: true, removed: true });
     }
 
+    jobs.splice(index, 1);
+    cleanupJobSubtitleFiles(job);
     saveQueue();
-
     res.json({ ok: true });
-
 });
 
 // ========================================
