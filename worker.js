@@ -21,8 +21,7 @@ const FormData = require('form-data');
 
 const {
     S3Client,
-    PutObjectCommand,
-    DeleteObjectCommand
+    PutObjectCommand
 } = require('@aws-sdk/client-s3');
 
 const {
@@ -65,44 +64,78 @@ function escapeVttText(text) {
 }
 
 function convertSrtToVtt(sourcePath) {
-    if (!sourcePath) return null;
-    const ext = path.extname(sourcePath).toLowerCase();
-    if (!['.srt', '.vtt'].includes(ext)) return null;
 
-    let text = fs.readFileSync(sourcePath, 'utf8')
+    if (
+        !sourcePath ||
+        path.extname(sourcePath).toLowerCase() !== '.srt'
+    ) {
+        return sourcePath;
+    }
+
+    const vttPath = `${sourcePath}.vtt`;
+
+    let srt = fs.readFileSync(
+        sourcePath,
+        'utf8'
+    )
         .replace(/^\uFEFF/, '')
         .replace(/\r\n?/g, '\n')
         .trim();
-    if (!text) throw new Error(`Subtitle file is empty: ${path.basename(sourcePath)}`);
 
-    // Parse cue blocks line-by-line; tolerate missing blank lines and SRT/VTT variants.
-    const lines = text.split('\n');
-    const cues = [];
-    for (let i = 0; i < lines.length; i++) {
-        const timeLine = lines[i].trim();
-        if (!/\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}\s*-->/.test(timeLine)) continue;
-        const match = timeLine.match(/^(.+?)\s*-->\s*(.+)$/);
-        if (!match) continue;
-        const normalize = (stamp) => {
-            const m = stamp.trim().match(/^(\d{1,2}:\d{2}:\d{2})[.,](\d{1,3})(.*)$/);
-            if (!m) return stamp.trim();
-            return `${m[1]}.${m[2].padEnd(3, '0')}${m[3] || ''}`;
-        };
-        const timing = `${normalize(match[1])} --> ${normalize(match[2])}`;
-        const body = [];
-        for (let j = i + 1; j < lines.length; j++) {
-            if (/^\s*\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}\s*-->/.test(lines[j].trim())) break;
-            if (!lines[j].trim() && body.length) break;
-            if (lines[j].trim() && !/^\s*\d+\s*$/.test(lines[j])) body.push(lines[j]);
-        }
-        if (body.join('').trim()) {
-            cues.push(`${timing}\n${escapeVttText(body.join('\n').trim())}`);
-        }
-    }
-    if (!cues.length) throw new Error(`No valid subtitle cues found in ${path.basename(sourcePath)}. Check that the file contains timestamp lines and subtitle text.`);
-    const vttPath = ext === '.vtt' ? sourcePath : `${sourcePath}.vtt`;
-    fs.writeFileSync(vttPath, `WEBVTT\n\n${cues.join('\n\n')}\n`, 'utf8');
+    const cues = srt.split(/\n{2,}/)
+        .map(block => {
+
+            const lines = block.split('\n');
+
+            const index = lines.findIndex(line =>
+                /^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s+-->/.test(line)
+            );
+
+            if (index < 0) return null;
+
+            const parts = lines[index].split(
+                /\s+-->\s+/
+            );
+
+            if (parts.length !== 2) return null;
+
+            const normalize = value =>
+                value.trim()
+                    .replace(',', '.')
+                    .replace(
+                        /(\d{2}:\d{2}:\d{2}\.\d{1,2})(?!\d)/,
+                        t => t.padEnd(12, '0')
+                    );
+
+            const endParts = parts[1].split(/\s+/);
+
+            const timing =
+                `${normalize(parts[0])} --> ` +
+                `${normalize(endParts[0])}` +
+                (
+                    endParts.length > 1
+                        ? ' ' + endParts.slice(1).join(' ')
+                        : ''
+                );
+
+            return (
+                `${timing}\n` +
+                escapeVttText(
+                    lines.slice(index + 1).join('\n').trim()
+                )
+            );
+
+        })
+        .filter(Boolean);
+
+    fs.writeFileSync(
+        vttPath,
+        `WEBVTT\n\n${cues.join('\n\n')}\n`,
+        'utf8'
+    );
+
     return vttPath;
+
 }
 
 // ========================================
@@ -148,8 +181,7 @@ function runFFmpeg(
     args,
     duration,
     updateStatus,
-    label,
-    signal
+    label
 ) {
 
     return new Promise((resolve, reject) => {
@@ -168,11 +200,6 @@ function runFFmpeg(
 
         let progressBuffer = '';
         let errorBuffer = '';
-        const abort = () => ffmpeg.kill('SIGTERM');
-        if (signal) {
-            if (signal.aborted) abort();
-            else signal.addEventListener('abort', abort, { once: true });
-        }
 
         ffmpeg.stdout.on('data', data => {
 
@@ -233,8 +260,7 @@ function runFFmpeg(
         ffmpeg.on('error', reject);
 
         ffmpeg.on('close', code => {
-            if (signal) signal.removeEventListener('abort', abort);
-            if (signal && signal.aborted) return reject(new Error('Job cancelled'));
+
             if (code === 0) {
                 resolve();
             } else {
@@ -289,8 +315,7 @@ async function uploadR2(
     filePath,
     key,
     contentType,
-    onProgress,
-    signal
+    onProgress
 ) {
 
     const size = fs.statSync(filePath).size;
@@ -349,8 +374,7 @@ async function uploadR2(
 
             ContentType: contentType
 
-        }),
-        signal ? { abortSignal: signal } : undefined
+        })
 
     );
 
@@ -368,11 +392,8 @@ async function processVideo(jobData) {
         title,
         url,
         subtitle1,
-        subtitle2,
-        signal
+        subtitle2
     } = jobData;
-
-    const checkCancelled = () => { if (signal && signal.aborted) throw new Error('Job cancelled'); };
 
     const updateStatus =
         typeof jobData.updateStatus === 'function'
@@ -410,7 +431,6 @@ async function processVideo(jobData) {
 
     let permanentId = null;
     let telegramFileId = null;
-    const uploadedR2Keys = [];
 
     let completed = false;
 
@@ -431,7 +451,6 @@ async function processVideo(jobData) {
             }
         );
 
-        checkCancelled();
         const response = await axios({
 
             url,
@@ -449,7 +468,6 @@ async function processVideo(jobData) {
             maxBodyLength: Infinity,
 
             timeout: 0,
-            signal,
 
             validateStatus: status =>
                 status >= 200 && status < 300
@@ -503,10 +521,8 @@ async function processVideo(jobData) {
         await pipeline(
             response.data,
             meter,
-            fs.createWriteStream(rawPath),
-            signal ? { signal } : {}
+            fs.createWriteStream(rawPath)
         );
-        checkCancelled();
 
         updateStatus(
             'Download complete — checking codecs',
@@ -573,10 +589,8 @@ async function processVideo(jobData) {
 
             await pipeline(
                 fs.createReadStream(rawPath),
-                fs.createWriteStream(outPath),
-                signal ? { signal } : {}
+                fs.createWriteStream(outPath)
             );
-            checkCancelled();
 
         } else {
 
@@ -620,10 +634,14 @@ async function processVideo(jobData) {
             args.push(
                 '-c:a',
                 'aac',
+                '-profile:a',
+                'aac_low',
                 '-b:a',
-                '160k',
+                '192k',
                 '-ac',
                 '2',
+                '-ar',
+                '48000',
                 '-movflags',
                 '+faststart',
                 '-progress',
@@ -633,9 +651,13 @@ async function processVideo(jobData) {
             );
 
             await runFFmpeg(
-                args, duration, updateStatus,
-                mode === 'AUDIO_ONLY' ? 'Converting audio to AAC' : 'Converting video to H.264 MP4',
-                signal
+                args,
+                duration,
+                updateStatus,
+
+                mode === 'AUDIO_ONLY'
+                    ? 'Converting audio to AAC'
+                    : 'Converting video to H.264 MP4'
             );
 
         }
@@ -660,7 +682,6 @@ async function processVideo(jobData) {
         const r2Key = `videos/${permanentId}.mp4`;
 
         // ========================================
-        checkCancelled();
         // 4. SUBTITLE CONVERSION
         // ========================================
 
@@ -669,7 +690,6 @@ async function processVideo(jobData) {
         sub2Vtt = convertSrtToVtt(subtitle2);
 
         // ========================================
-        checkCancelled();
         // 5. R2 VIDEO UPLOAD
         // ========================================
 
@@ -702,18 +722,15 @@ async function processVideo(jobData) {
                     }
                 );
 
-            },
-            signal
+            }
         );
 
-        uploadedR2Keys.push(r2Key);
         updateStatus(
             'R2 video upload complete',
             84
         );
 
         // ========================================
-        checkCancelled();
         // 6. SUBTITLE UPLOAD
         // ========================================
 
@@ -779,15 +796,12 @@ async function processVideo(jobData) {
                         }
                     );
 
-                },
-                signal
+                }
             );
-            uploadedR2Keys.push(task.key);
 
         }
 
         // ========================================
-        checkCancelled();
         // 7. TELEGRAM UPLOAD
         // ========================================
 
@@ -895,7 +909,6 @@ async function processVideo(jobData) {
                         maxContentLength: Infinity,
 
                         timeout: 0,
-                        signal,
 
                         onUploadProgress: event => {
 
@@ -1030,19 +1043,6 @@ async function processVideo(jobData) {
         // ========================================
         // 9. CLEANUP
         // ========================================
-
-        if (!completed && uploadedR2Keys.length) {
-            for (const key of uploadedR2Keys) {
-                try {
-                    await s3Client.send(new DeleteObjectCommand({
-                        Bucket: process.env.R2_BUCKET_NAME,
-                        Key: key
-                    }));
-                } catch (e) {
-                    console.error(`Could not remove partial R2 object ${key}:`, e.message);
-                }
-            }
-        }
 
         const cleanup = [
             rawPath,
