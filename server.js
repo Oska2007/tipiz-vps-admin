@@ -605,6 +605,58 @@ app.delete('/api/jobs/:id', (req, res) => {
 });
 
 // ========================================
+// CLEAR TEMP FILES
+// ========================================
+
+app.post('/api/temp/clear', (req, res) => {
+    const busyJob = jobs.find(j =>
+        j.status === 'processing' ||
+        j.status === 'queued' ||
+        j.status === 'cancelling'
+    );
+
+    if (busyJob) {
+        return res.status(409).json({
+            ok: false,
+            error: 'Wait until the queue is idle, then clear temp files.'
+        });
+    }
+
+    let removedFiles = 0;
+    let removedFolders = 0;
+    const errors = [];
+
+    for (const entry of fs.readdirSync(TEMP_DIR, { withFileTypes: true })) {
+        const entryPath = path.join(TEMP_DIR, entry.name);
+
+        try {
+            if (entry.isDirectory()) {
+                fs.rmSync(entryPath, { recursive: true, force: true });
+                removedFolders++;
+            } else {
+                fs.unlinkSync(entryPath);
+                removedFiles++;
+            }
+        } catch (e) {
+            errors.push(`${entry.name}: ${e.message}`);
+        }
+    }
+
+    if (errors.length) {
+        return res.status(500).json({
+            ok: false,
+            error: `Could not clear all temp files: ${errors.slice(0, 3).join('; ')}`
+        });
+    }
+
+    res.json({
+        ok: true,
+        removedFiles,
+        removedFolders
+    });
+});
+
+// ========================================
 // CLOUDFLARE API
 // ========================================
 

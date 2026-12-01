@@ -353,6 +353,19 @@
         background: #572638;
       }
 
+      .temp-toolbar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 12px;
+      }
+
+      .clear-temp {
+        background: #572638;
+        white-space: nowrap;
+      }
+
       .empty {
         text-align: center;
         color: var(--muted);
@@ -419,6 +432,15 @@
           display: block;
           margin-top: 3px;
         }
+
+        .temp-toolbar {
+          align-items: stretch;
+          flex-direction: column;
+        }
+
+        .clear-temp {
+          width: 100%;
+        }
       }
     </style>
   </head>
@@ -466,7 +488,18 @@
       </section>
 
       <section class="card">
-        <h2>Live Processing Queue</h2>
+        <div class="temp-toolbar">
+          <h2>Live Processing Queue</h2>
+
+          <button
+            class="btn clear-temp"
+            id="btnClearTemp"
+            type="button"
+            onclick="clearTempFiles()"
+          >
+            Clear All Temp Files
+          </button>
+        </div>
 
         <div class="summary" id="summary"></div>
 
@@ -970,6 +1003,52 @@
           await fetchStatus();
         } catch (e) {
           alert(e.message);
+        }
+      }
+
+      // ========================================
+      // CLEAR TEMP FILES
+      // ========================================
+
+      async function clearTempFiles() {
+        if (!confirm("Clear every file and folder inside the temp directory?")) {
+          return;
+        }
+
+        const btn = document.getElementById("btnClearTemp");
+        btn.disabled = true;
+        btn.textContent = "Clearing…";
+
+        try {
+          const r = await fetch("/api/temp/clear", {
+            method: "POST",
+            headers: {
+              Accept: "application/json",
+            },
+          });
+
+          const d = await r.json().catch(() => ({
+            error: "Unexpected server response",
+          }));
+
+          if (r.status === 401) {
+            location.href = "/login.html";
+            return;
+          }
+
+          if (!r.ok) {
+            throw new Error(d.error || `Request failed (${r.status})`);
+          }
+
+          await fetchStatus();
+          alert(
+            `Temp cleanup complete. Removed ${d.removedFiles || 0} file(s) and ${d.removedFolders || 0} folder(s).`,
+          );
+        } catch (e) {
+          alert(`Error: ${e.message}`);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Clear All Temp Files";
         }
       }
 
