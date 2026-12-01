@@ -57,19 +57,111 @@ const s3Client = new S3Client({
 function escapeVttText(text) {
 
     return text
+        .replace(/\0/g, '')
+        .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+        .replace(/\{\\[^}]*\}/g, '')
+        .replace(/\[[^\]]*(?:style|font|color|size|align)[^\]]*\]/gi, '')
+        .replace(/<[^>]*>/g, '')
+        .replace(/&nbsp;|&ensp;|&emsp;|&thinsp;/gi, ' ')
+        .replace(/&#0*38;|&amp;/gi, '&')
+        .replace(/&#0*(\d+);/g, (match, code) => {
+            const value = Number(code);
+            return Number.isSafeInteger(value) && value > 0
+                ? String.fromCodePoint(value)
+                : '';
+        })
+        .replace(/&#x0*([0-9a-f]+);/gi, (match, code) => {
+            const value = Number.parseInt(code, 16);
+            return Number.isSafeInteger(value) && value > 0
+                ? String.fromCodePoint(value)
+                : '';
+        })
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+        .replace(/>/g, '&gt;')
+        .replace(/^[\s\u200B-\u200D\uFEFF]+|[\s\u200B-\u200D\uFEFF]+$/g, '')
+        .replace(/[\u200B-\u200D\uFEFF]/g, '');
+
+}
+
+function cleanVttSource(sourcePath) {
+
+    if (
+        !sourcePath ||
+        path.extname(sourcePath).toLowerCase() !== '.vtt'
+    ) {
+        return sourcePath;
+    }
+
+    const source = fs.readFileSync(sourcePath, 'utf8')
+        .replace(/^\uFEFF/, '')
+        .replace(/\r\n?/g, '\n');
+
+    const blocks = source.replace(/^WEBVTT[^\n]*\n?/i, '')
+        .split(/\n{2,}/);
+
+    const cues = [];
+
+    for (const block of blocks) {
+        const lines = block.split('\n');
+
+        if (
+            !lines.length ||
+            /^NOTE(?:\s|$)/i.test(lines[0]) ||
+            /^STYLE(?:\s|$)/i.test(lines[0]) ||
+            /^REGION(?:\s|$)/i.test(lines[0])
+        ) {
+            continue;
+        }
+
+        const timingIndex = lines.findIndex(line =>
+            /^\s*(?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{1,3}\s+-->\s*/.test(line)
+        );
+
+        if (timingIndex < 0) continue;
+
+        const timingParts = lines[timingIndex].split(/\s+-->\s+/);
+        const timing = timingParts.length === 2
+            ? `${timingParts[0].trim().replace(',', '.')} --> ${timingParts[1].trim().replace(',', '.').split(/\s+/)[0]}`
+            : '';
+
+        if (!timing) continue;
+
+        const text = escapeVttText(
+            lines.slice(timingIndex + 1).join('\n').trim()
+        );
+
+        if (text) {
+            cues.push(`${timing}\n${text}`);
+        }
+    }
+
+    const cleanPath = `${sourcePath}.clean.vtt`;
+
+    fs.writeFileSync(
+        cleanPath,
+        `WEBVTT\n\n${cues.join('\n\n')}\n`,
+        'utf8'
+    );
+
+    return cleanPath;
 
 }
 
 function convertSrtToVtt(sourcePath) {
 
-    if (
-        !sourcePath ||
-        path.extname(sourcePath).toLowerCase() !== '.srt'
-    ) {
-        return sourcePath;
+    if (!sourcePath) {
+        return null;
+    }
+
+    const extension = path.extname(sourcePath).toLowerCase();
+
+    if (extension === '.vtt') {
+        return cleanVttSource(sourcePath);
+    }
+
+    if (extension !== '.srt') {
+        return null;
     }
 
     const vttPath = `${sourcePath}.vtt`;
@@ -181,7 +273,8 @@ function runFFmpeg(
     args,
     duration,
     updateStatus,
-    label
+    label,
+    signal
 ) {
 
     return new Promise((resolve, reject) => {
@@ -257,9 +350,22 @@ function runFFmpeg(
 
         });
 
+        const abort = () => {
+            ffmpeg.kill('SIGKILL');
+            reject(new Error('Job cancelled'));
+        };
+
+        if (signal?.aborted) {
+            abort();
+            return;
+        }
+
+        signal?.addEventListener('abort', abort, { once: true });
+
         ffmpeg.on('error', reject);
 
         ffmpeg.on('close', code => {
+            signal?.removeEventListener('abort', abort);
 
             if (code === 0) {
                 resolve();
@@ -315,7 +421,8 @@ async function uploadR2(
     filePath,
     key,
     contentType,
-    onProgress
+    onProgress,
+    signal
 ) {
 
     const size = fs.statSync(filePath).size;
@@ -372,8 +479,10 @@ async function uploadR2(
 
             ContentLength: size,
 
-            ContentType: contentType
+            ContentType: contentType,
 
+        }, {
+            abortSignal: signal
         })
 
     );
@@ -392,7 +501,8 @@ async function processVideo(jobData) {
         title,
         url,
         subtitle1,
-        subtitle2
+        subtitle2,
+        signal
     } = jobData;
 
     const updateStatus =
@@ -456,6 +566,8 @@ async function processVideo(jobData) {
             url,
 
             method: 'GET',
+
+            signal,
 
             responseType: 'stream',
 
@@ -657,7 +769,8 @@ async function processVideo(jobData) {
 
                 mode === 'AUDIO_ONLY'
                     ? 'Converting audio to AAC'
-                    : 'Converting video to H.264 MP4'
+                    : 'Converting video to H.264 MP4',
+                signal
             );
 
         }
@@ -722,7 +835,8 @@ async function processVideo(jobData) {
                     }
                 );
 
-            }
+            },
+            signal
         );
 
         updateStatus(
@@ -796,7 +910,8 @@ async function processVideo(jobData) {
                         }
                     );
 
-                }
+                },
+                signal
             );
 
         }
@@ -908,6 +1023,8 @@ async function processVideo(jobData) {
 
                         maxContentLength: Infinity,
 
+                        signal,
+
                         timeout: 0,
 
                         onUploadProgress: event => {
@@ -1003,7 +1120,8 @@ async function processVideo(jobData) {
                         `Bearer ${process.env.CF_VPS_API_KEY}`
                 },
 
-                timeout: 60000
+                timeout: 60000,
+                signal
             }
 
         );
