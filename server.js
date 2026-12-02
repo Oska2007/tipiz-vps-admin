@@ -572,6 +572,33 @@ function cleanupJobSubtitleFiles(job) {
     }
 }
 
+app.delete('/api/history', (req, res) => {
+    const historyStatuses = new Set([
+        'completed',
+        'failed',
+        'cancelled'
+    ]);
+    const remaining = [];
+    let removedJobs = 0;
+
+    for (const job of jobs) {
+        if (historyStatuses.has(job.status)) {
+            cleanupJobSubtitleFiles(job);
+            removedJobs++;
+        } else {
+            remaining.push(job);
+        }
+    }
+
+    jobs = remaining;
+    saveQueue();
+
+    res.json({
+        ok: true,
+        removedJobs
+    });
+});
+
 // ========================================
 // DELETE HISTORY JOB
 // ========================================

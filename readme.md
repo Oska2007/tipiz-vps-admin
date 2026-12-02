@@ -354,6 +354,8 @@ The queue processes one job at a time. Processing, queued, cancelling and active
 - cancelling jobs become cancelled
 - completed, failed and cancelled jobs remain in the last 100 history entries
 
+Use **Clear History** to remove all completed, failed and cancelled jobs at once. Queued and processing jobs are kept.
+
 Retry is available for failed jobs. The retry requires the original temporary subtitle files to still exist.
 
 ## 12. Updating the application
