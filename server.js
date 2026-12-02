@@ -8,7 +8,7 @@ const session = require('express-session');
 const multer = require('multer');
 const fs = require('fs');
 const { randomUUID } = require('crypto');
-const { processVideo } = require('./worker');
+const { processVideo, retryTelegramUpload } = require('./worker');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -50,6 +50,11 @@ for (const job of jobs) {
         job.status = 'queued';
         job.stage = 'Waiting after server restart';
         job.progress = 0;
+        job.updatedAt = new Date().toISOString();
+    } else if (job.status === 'telegram_retrying') {
+        job.status = 'completed';
+        job.stage = 'Telegram retry interrupted by server restart';
+        job.telegramError = 'Telegram retry was interrupted by a server restart. Please retry it.';
         job.updatedAt = new Date().toISOString();
     }
 }
@@ -202,6 +207,10 @@ function publicJob(job) {
         subtitle1,
         subtitle2,
         url,
+        permanentId,
+        r2Key,
+        telegramFileId,
+        duration,
         ...safe
     } = job;
 
@@ -295,7 +304,7 @@ async function runQueue() {
 
             try {
 
-                await processVideo({
+                const result = await processVideo({
                     ...job,
                     signal: controller.signal,
                     updateStatus: report
@@ -308,7 +317,12 @@ async function runQueue() {
                     stage: 'Completed',
                     progress: 100,
                     completedAt: new Date().toISOString(),
-                    error: null
+                    error: null,
+                    permanentId: result.permanentId,
+                    r2Key: result.r2Key,
+                    telegramFileId: result.telegramFileId,
+                    telegramError: result.telegramError,
+                    duration: result.duration
                 });
 
             } catch (err) {
@@ -564,6 +578,73 @@ app.post('/api/jobs/:id/retry', (req, res) => {
 
 });
 
+app.post('/api/jobs/:id/telegram-retry', (req, res) => {
+    const job = jobs.find(j => j.id === req.params.id);
+
+    if (!job) {
+        return res.status(404).json({
+            ok: false,
+            error: 'Job not found.'
+        });
+    }
+
+    if (job.status !== 'completed' || !job.telegramError) {
+        return res.status(409).json({
+            ok: false,
+            error: 'Only completed jobs with a failed Telegram upload can be retried.'
+        });
+    }
+
+    if (!job.permanentId || !job.r2Key) {
+        return res.status(409).json({
+            ok: false,
+            error: 'R2 upload details are missing; resubmit this video.'
+        });
+    }
+
+    if (!process.env.TG_BOT_TOKEN || !process.env.TG_CHAT_ID) {
+        return res.status(409).json({
+            ok: false,
+            error: 'Telegram is not configured. Set TG_BOT_TOKEN and TG_CHAT_ID first.'
+        });
+    }
+
+    updateJob(job.id, {
+        status: 'telegram_retrying',
+        stage: 'Retrying Telegram upload',
+        progress: null,
+        telegramError: null
+    });
+
+    setImmediate(async () => {
+        try {
+            const result = await retryTelegramUpload(job);
+            updateJob(job.id, {
+                status: 'completed',
+                stage: 'Completed — Telegram upload successful',
+                progress: 100,
+                telegramFileId: result.telegramFileId,
+                telegramError: null
+            });
+        } catch (err) {
+            console.error(`Telegram retry for job ${job.id} failed:`, err);
+            updateJob(job.id, {
+                status: 'completed',
+                stage: 'Telegram retry failed',
+                progress: 100,
+                telegramFileId: err.telegramFileId || job.telegramFileId || null,
+                telegramError: String(
+                    err.response?.data?.description ||
+                    err.message ||
+                    'Telegram retry failed.'
+                ).slice(0, 1500)
+            });
+        }
+    });
+
+    res.status(202).json({ ok: true });
+});
+
 function cleanupJobSubtitleFiles(job) {
     for (const file of [job.subtitle1, job.subtitle2]) {
         if (file && fs.existsSync(file)) {
@@ -581,6 +662,13 @@ app.delete('/api/jobs/:id', (req, res) => {
     if (index < 0) return res.status(404).json({ ok: false, error: 'Job not found.' });
 
     const job = jobs[index];
+    if (job.status === 'telegram_retrying') {
+        return res.status(409).json({
+            ok: false,
+            error: 'Wait until the Telegram retry finishes before removing this job.'
+        });
+    }
+
     if (job.status === 'processing') {
         const controller = activeControllers.get(job.id);
         if (!controller) return res.status(409).json({ ok: false, error: 'Job is stopping; try again shortly.' });

@@ -356,6 +356,8 @@ The queue processes one job at a time. Processing, queued, cancelling and active
 
 Retry is available for failed jobs. The retry requires the original temporary subtitle files to still exist.
 
+If the video and database sync completed but Telegram upload failed, use **Retry Telegram** on that completed job. It reuses the video stored in R2 and does not repeat video processing or R2 upload.
+
 ## 12. Updating the application
 
 ```bash
