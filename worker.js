@@ -21,8 +21,7 @@ const FormData = require('form-data');
 
 const {
     S3Client,
-    PutObjectCommand,
-    GetObjectCommand
+    PutObjectCommand
 } = require('@aws-sdk/client-s3');
 
 const {
@@ -542,7 +541,6 @@ async function processVideo(jobData) {
 
     let permanentId = null;
     let telegramFileId = null;
-    let telegramError = null;
 
     let completed = false;
 
@@ -1054,12 +1052,6 @@ async function processVideo(jobData) {
                     tgRes.data?.result?.video?.file_id ||
                     null;
 
-                if (!telegramFileId) {
-                    throw new Error(
-                        'Telegram response did not include a video file ID.'
-                    );
-                }
-
                 updateStatus(
                     'Telegram upload complete',
                     97
@@ -1072,16 +1064,13 @@ async function processVideo(jobData) {
                     e.response?.data?.description || e.message
                 );
 
-                telegramError =
-                    e.response?.data?.description ||
-                    e.message ||
-                    'Telegram upload failed.';
-
                 updateStatus(
                     'Telegram upload failed — continuing with database sync',
                     97,
                     {
-                        detail: telegramError
+                        detail:
+                            e.response?.data?.description ||
+                            e.message
                     }
                 );
 
@@ -1155,9 +1144,7 @@ async function processVideo(jobData) {
         return {
             permanentId,
             r2Key,
-            telegramFileId,
-            telegramError,
-            duration
+            telegramFileId
         };
 
     } catch (err) {
@@ -1232,99 +1219,11 @@ async function processVideo(jobData) {
 
 }
 
-async function retryTelegramUpload({
-    permanentId,
-    r2Key,
-    title,
-    duration,
-    telegramFileId
-}) {
-    let fileId = telegramFileId || null;
-
-    if (!fileId) {
-        const object = await s3Client.send(
-            new GetObjectCommand({
-                Bucket: process.env.R2_BUCKET_NAME,
-                Key: r2Key
-            })
-        );
-
-        if (!object.Body) {
-            throw new Error('R2 did not return the uploaded video.');
-        }
-
-        const form = new FormData();
-        form.append('chat_id', process.env.TG_CHAT_ID);
-        form.append('video', object.Body, {
-            filename: `${permanentId}.mp4`,
-            contentType: 'video/mp4',
-            knownLength: object.ContentLength
-        });
-        form.append('caption', `🎬 ${title}\nID: ${permanentId}`);
-        form.append('supports_streaming', 'true');
-
-        if (duration > 0) {
-            form.append('duration', String(Math.round(duration)));
-        }
-
-        const tgUrl =
-            process.env.TG_API_BASE_URL ||
-            'http://localhost:8081';
-
-        const tgRes = await axios.post(
-            `${tgUrl}/bot${process.env.TG_BOT_TOKEN}/sendVideo`,
-            form,
-            {
-                headers: form.getHeaders(),
-                maxBodyLength: Infinity,
-                maxContentLength: Infinity,
-                timeout: 0
-            }
-        );
-
-        fileId = tgRes.data?.result?.video?.file_id || null;
-
-        if (!fileId) {
-            throw new Error(
-                'Telegram response did not include a video file ID.'
-            );
-        }
-    }
-
-    try {
-        const syncUrl =
-            `${process.env.CF_API_URL || 'https://tipiz.moviezonee.workers.dev'}/api/vps/sync`;
-
-        await axios.post(
-            syncUrl,
-            {
-                uuid: permanentId,
-                title,
-                r2_key: r2Key,
-                telegram_file_id: fileId,
-                source_type: 'r2'
-            },
-            {
-                headers: {
-                    Authorization: `Bearer ${process.env.CF_VPS_API_KEY}`
-                },
-                timeout: 60000
-            }
-        );
-    } catch (err) {
-        err.telegramFileId = fileId;
-        throw err;
-    }
-
-    return { telegramFileId: fileId };
-}
-
 // ========================================
 // EXPORT
 // ========================================
 
 module.exports = {
     processVideo,
-    retryTelegramUpload,
     convertSrtToVtt
 };

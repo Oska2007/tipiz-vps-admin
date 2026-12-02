@@ -792,11 +792,8 @@
               </button>
             </div>
           `;
-        } else if (j.status === "cancelling" || j.status === "telegram_retrying") {
-          const activeMessage = j.status === "telegram_retrying"
-            ? "Retrying Telegram…"
-            : "Cancelling…";
-          buttons = `<div class="actions"><span class="stage">${activeMessage}</span></div>`;
+        } else if (j.status === "cancelling") {
+          buttons = `<div class="actions"><span class="stage">Cancelling…</span></div>`;
         } else if (j.status === "failed") {
           buttons = `
 
@@ -820,19 +817,9 @@
 
         `;
         } else if (j.status === "completed") {
-          const telegramRetry = j.telegramRetryAvailable
-            ? `
-                <button class="btn smallbtn" onclick="retryTelegramJob('${esc(j.id)}')">
-                    Retry Telegram
-                </button>
-            `
-            : "";
-
           buttons = `
 
             <div class="actions">
-
-                ${telegramRetry}
 
                 <button
                     class="btn smallbtn danger"
@@ -900,8 +887,6 @@
 
             ${j.error ? `<div class="error">${esc(j.error)}</div>` : ""}
 
-            ${j.telegramError ? `<div class="error">Telegram: ${esc(j.telegramError)}</div>` : ""}
-
             ${buttons}
 
         </article>
@@ -932,7 +917,6 @@
           const counts = {
             queued: 0,
             processing: 0,
-            telegram_retrying: 0,
             completed: 0,
             failed: 0,
             cancelled: 0,
@@ -955,7 +939,7 @@
             .join("");
 
           const active = jobs.filter((j) =>
-            ["processing", "queued", "cancelling", "telegram_retrying"].includes(j.status),
+            ["processing", "queued", "cancelling"].includes(j.status),
           );
 
           const history = jobs
@@ -981,24 +965,6 @@
       async function retryJob(id) {
         try {
           const r = await fetch(`/api/jobs/${encodeURIComponent(id)}/retry`, {
-            method: "POST",
-          });
-
-          const d = await r.json();
-
-          if (!r.ok) {
-            throw new Error(d.error);
-          }
-
-          fetchStatus();
-        } catch (e) {
-          alert(e.message);
-        }
-      }
-
-      async function retryTelegramJob(id) {
-        try {
-          const r = await fetch(`/api/jobs/${encodeURIComponent(id)}/telegram-retry`, {
             method: "POST",
           });
 
