@@ -1059,18 +1059,27 @@ async function processVideo(jobData) {
 
             } catch (e) {
 
+                const responseData = e.response?.data;
+                const telegramError = String(
+                    responseData?.description ||
+                    (typeof responseData === 'string'
+                        ? responseData
+                        : responseData
+                            ? JSON.stringify(responseData)
+                            : e.message) ||
+                    'Telegram upload failed.'
+                ).slice(0, 1000);
+
                 console.error(
-                    'Telegram upload failed:',
-                    e.response?.data?.description || e.message
+                    `Telegram upload failed (HTTP ${e.response?.status || 'no response'}):`,
+                    telegramError
                 );
 
                 updateStatus(
                     'Telegram upload failed — continuing with database sync',
                     97,
                     {
-                        detail:
-                            e.response?.data?.description ||
-                            e.message
+                        detail: telegramError
                     }
                 );
 
