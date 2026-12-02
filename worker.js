@@ -785,6 +785,7 @@ async function processVideo(jobData) {
         }
 
         const fileSize = fs.statSync(outPath).size;
+        fs.unlinkSync(rawPath);
 
         console.log(
             `Processing mode: ${mode}; output ${(fileSize / 1048576).toFixed(2)} MB`
