@@ -201,6 +201,18 @@ const activeControllers = new Map();
 
 const MAX_HISTORY = 100;
 
+function legacyTelegramFailure(job) {
+    if (job.telegramError) return true;
+    if (job.permanentId || !job.detail) return false;
+
+    const detail = String(job.detail).trim();
+    return ![
+        'Connecting to source…',
+        'No re-encoding required',
+        'Preparing upload'
+    ].includes(detail) && !/^\d+% of video timeline$/.test(detail);
+}
+
 function publicJob(job) {
 
     const {
@@ -214,7 +226,13 @@ function publicJob(job) {
         ...safe
     } = job;
 
-    return safe;
+    return {
+        ...safe,
+        telegramRetryAvailable: Boolean(
+            job.status === 'completed' &&
+            legacyTelegramFailure(job)
+        )
+    };
 
 }
 
@@ -578,7 +596,107 @@ app.post('/api/jobs/:id/retry', (req, res) => {
 
 });
 
-app.post('/api/jobs/:id/telegram-retry', (req, res) => {
+function normalizeVideoTitle(title) {
+    return typeof title === 'string'
+        ? title.trim().replace(/\s+/g, ' ').toLowerCase()
+        : '';
+}
+
+function videoRecords(payload) {
+    if (Array.isArray(payload)) return payload;
+
+    const candidates = [
+        payload?.videos,
+        payload?.data,
+        payload?.results,
+        payload?.items,
+        payload?.data?.videos,
+        payload?.data?.results,
+        payload?.data?.items
+    ];
+
+    return candidates.find(Array.isArray) || [];
+}
+
+async function findLegacyVideo(job) {
+    const records = videoRecords(await cfFetch('/api/vps/videos'));
+    const title = normalizeVideoTitle(job.title);
+
+    const matches = records.reduce((found, video) => {
+        if (normalizeVideoTitle(video?.title) !== title) return found;
+
+        const key = video.r2_key || video.r2Key;
+        const keyMatch = typeof key === 'string'
+            ? key.match(/^videos\/([0-9a-f-]{36})\.mp4$/i)
+            : null;
+        const candidateId =
+            video.uuid ||
+            video.permanentId ||
+            (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(video.id || '')
+                ? video.id
+                : null) ||
+            keyMatch?.[1];
+
+        if (
+            typeof candidateId !== 'string' ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(candidateId)
+        ) {
+            return found;
+        }
+
+        const r2Key = key || `videos/${candidateId}.mp4`;
+        if (r2Key !== `videos/${candidateId}.mp4`) return found;
+        const hasTelegramId =
+            Object.prototype.hasOwnProperty.call(video, 'telegram_file_id') ||
+            Object.prototype.hasOwnProperty.call(video, 'telegramFileId');
+
+        found.push({
+            permanentId: candidateId,
+            r2Key,
+            telegramFileId:
+                video.telegram_file_id || video.telegramFileId || null,
+            hasTelegramId
+        });
+
+        return found;
+    }, []);
+
+    if (matches.length !== 1) {
+        const error = new Error(
+            matches.length
+                ? 'Multiple Cloudflare videos match this title. Cannot safely choose one to retry.'
+                : 'No matching Cloudflare video was found for this old history entry.'
+        );
+        error.status = 409;
+        throw error;
+    }
+
+    const video = matches[0];
+    if (!video.hasTelegramId) {
+        const error = new Error(
+            'Cloudflare did not return Telegram status for the matching video, so it cannot be safely retried.'
+        );
+        error.status = 409;
+        throw error;
+    }
+
+    if (video.telegramFileId) {
+        const error = new Error(
+            'This video already has a Telegram file ID in Cloudflare.'
+        );
+        error.status = 409;
+        throw error;
+    }
+
+    return {
+        permanentId: video.permanentId,
+        r2Key: video.r2Key,
+        telegramFileId: video.telegramFileId,
+        duration: job.duration
+    };
+}
+
+app.post('/api/jobs/:id/telegram-retry', async (req, res) => {
     const job = jobs.find(j => j.id === req.params.id);
 
     if (!job) {
@@ -588,17 +706,13 @@ app.post('/api/jobs/:id/telegram-retry', (req, res) => {
         });
     }
 
-    if (job.status !== 'completed' || !job.telegramError) {
+    if (
+        job.status !== 'completed' ||
+        !legacyTelegramFailure(job)
+    ) {
         return res.status(409).json({
             ok: false,
             error: 'Only completed jobs with a failed Telegram upload can be retried.'
-        });
-    }
-
-    if (!job.permanentId || !job.r2Key) {
-        return res.status(409).json({
-            ok: false,
-            error: 'R2 upload details are missing; resubmit this video.'
         });
     }
 
@@ -609,16 +723,42 @@ app.post('/api/jobs/:id/telegram-retry', (req, res) => {
         });
     }
 
+    let retryData = {
+        permanentId: job.permanentId,
+        r2Key: job.r2Key,
+        telegramFileId: job.telegramFileId,
+        duration: job.duration
+    };
+
+    if (!retryData.permanentId || !retryData.r2Key) {
+        try {
+            retryData = await findLegacyVideo(job);
+        } catch (err) {
+            return res.status(err.status || 502).json({
+                ok: false,
+                error: err.message || 'Could not find the matching Cloudflare video.'
+            });
+        }
+    }
+
     updateJob(job.id, {
         status: 'telegram_retrying',
         stage: 'Retrying Telegram upload',
         progress: null,
-        telegramError: null
+        detail: null,
+        telegramError: null,
+        permanentId: retryData.permanentId,
+        r2Key: retryData.r2Key,
+        telegramFileId: retryData.telegramFileId,
+        duration: retryData.duration
     });
 
     setImmediate(async () => {
         try {
-            const result = await retryTelegramUpload(job);
+            const result = await retryTelegramUpload({
+                ...job,
+                ...retryData
+            });
             updateJob(job.id, {
                 status: 'completed',
                 stage: 'Completed — Telegram upload successful',

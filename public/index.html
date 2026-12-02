@@ -820,7 +820,7 @@
 
         `;
         } else if (j.status === "completed") {
-          const telegramRetry = j.telegramError
+          const telegramRetry = j.telegramRetryAvailable
             ? `
                 <button class="btn smallbtn" onclick="retryTelegramJob('${esc(j.id)}')">
                     Retry Telegram
