@@ -356,7 +356,7 @@ The queue processes one job at a time. Processing, queued, cancelling and active
 
 Retry is available for failed jobs. The retry requires the original temporary subtitle files to still exist.
 
-If the video and database sync completed but Telegram upload failed, use **Retry Telegram** on that completed job. It reuses the video stored in R2 and does not repeat video processing or R2 upload. For older history entries without saved R2 metadata, the app looks up a unique Cloudflare video by title and retries only if Cloudflare shows no Telegram file ID. Ambiguous or already-linked records are not retried.
+If the video and database sync completed but Telegram upload failed, use **Retry Telegram** on that completed job. It reuses the video stored in R2 and does not repeat video processing or R2 upload. For older history entries without saved R2 metadata, the app looks up a unique Cloudflare video by title and retries unless Cloudflare returns an existing Telegram file ID. Ambiguous or already-linked records are not retried.
 
 ## 12. Updating the application
 

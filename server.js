@@ -646,16 +646,10 @@ async function findLegacyVideo(job) {
 
         const r2Key = key || `videos/${candidateId}.mp4`;
         if (r2Key !== `videos/${candidateId}.mp4`) return found;
-        const hasTelegramId =
-            Object.prototype.hasOwnProperty.call(video, 'telegram_file_id') ||
-            Object.prototype.hasOwnProperty.call(video, 'telegramFileId');
-
         found.push({
             permanentId: candidateId,
             r2Key,
-            telegramFileId:
-                video.telegram_file_id || video.telegramFileId || null,
-            hasTelegramId
+            telegramFileId: video.telegram_file_id || video.telegramFileId || null
         });
 
         return found;
@@ -672,14 +666,6 @@ async function findLegacyVideo(job) {
     }
 
     const video = matches[0];
-    if (!video.hasTelegramId) {
-        const error = new Error(
-            'Cloudflare did not return Telegram status for the matching video, so it cannot be safely retried.'
-        );
-        error.status = 409;
-        throw error;
-    }
-
     if (video.telegramFileId) {
         const error = new Error(
             'This video already has a Telegram file ID in Cloudflare.'
