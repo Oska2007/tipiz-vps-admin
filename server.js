@@ -419,6 +419,21 @@ app.post(
 
         }
 
+        const embedSoftSubtitles =
+            req.body.embedSoftSubtitles === undefined ||
+            req.body.embedSoftSubtitles === 'true';
+
+        if (
+            req.body.embedSoftSubtitles !== undefined &&
+            req.body.embedSoftSubtitles !== 'true' &&
+            req.body.embedSoftSubtitles !== 'false'
+        ) {
+            return res.status(400).json({
+                ok: false,
+                error: 'embedSoftSubtitles must be true or false.'
+            });
+        }
+
         const filesMap = {};
 
         for (const file of (req.files || [])) {
@@ -460,6 +475,8 @@ app.post(
                 subtitle1: filesMap[`sub1_${i}`] || null,
 
                 subtitle2: filesMap[`sub2_${i}`] || null,
+
+                embedSoftSubtitles,
 
                 status: 'queued',
 

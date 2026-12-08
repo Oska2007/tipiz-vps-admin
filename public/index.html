@@ -149,6 +149,20 @@
         padding: 7px;
       }
 
+      .soft-subtitles-option {
+        display: flex;
+        align-items: flex-start;
+        gap: 9px;
+        margin: 4px 0 12px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .soft-subtitles-option input {
+        margin: 3px 0 0;
+        accent-color: var(--blue);
+      }
+
       .btn {
         border: 0;
 
@@ -480,6 +494,14 @@
           ＋ Add Another Video (Max 10)
         </button>
 
+        <label class="soft-subtitles-option">
+          <input id="embedSoftSubtitles" type="checkbox" checked />
+          <span>
+            Embed uploaded subtitles as soft tracks in the MP4 (Sinhala is
+            default). VTT files will also continue uploading to R2.
+          </span>
+        </label>
+
         <button
           class="btn submit"
           id="btnSubmit"
@@ -692,6 +714,13 @@
         fd.append("titles", JSON.stringify(titles));
 
         fd.append("urls", JSON.stringify(urls));
+
+        fd.append(
+          "embedSoftSubtitles",
+          document.getElementById("embedSoftSubtitles").checked
+            ? "true"
+            : "false",
+        );
 
         btn.disabled = true;
 
