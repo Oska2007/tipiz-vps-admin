@@ -470,14 +470,14 @@
         <h2>Batch Video Processing</h2>
 
         <p class="sub">
-          Add up to 10 video links per batch. Jobs are processed one at a time.
+          Add any number of video links per batch. Jobs are processed one at a time.
           Queue survives server restarts.
         </p>
 
         <div id="rows-container"></div>
 
         <button class="btn add" type="button" onclick="addRow()">
-          ＋ Add Another Video (Max 10)
+          ＋ Add Another Video
         </button>
 
         <button
@@ -538,10 +538,6 @@
       // ========================================
 
       function addRow() {
-        if (rowCount >= 10) {
-          return alert("Maximum 10 videos allowed per batch.");
-        }
-
         const id = nextRowId++;
 
         rowCount++;
@@ -683,10 +679,6 @@
 
         if (!titles.length) {
           return alert("Please add at least one video.");
-        }
-
-        if (titles.length > 10) {
-          return alert("Maximum 10 videos allowed per batch.");
         }
 
         fd.append("titles", JSON.stringify(titles));

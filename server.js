@@ -91,12 +91,7 @@ const upload = multer({
             cb(null, `${randomUUID()}${ext}`);
         }
 
-    }),
-
-    limits: {
-        files: 20,
-        fields: 30
-    }
+    })
 });
 
 if (!process.env.SESSION_SECRET) {
@@ -389,13 +384,12 @@ app.post(
             !Array.isArray(titles) ||
             !Array.isArray(urls) ||
             titles.length < 1 ||
-            titles.length > 10 ||
             titles.length !== urls.length
         ) {
 
             return res.status(400).json({
                 ok: false,
-                error: 'A batch must contain 1-10 matching titles and URLs.'
+                error: 'A batch must contain at least one matching title and URL.'
             });
 
         }
