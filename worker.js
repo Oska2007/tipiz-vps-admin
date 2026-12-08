@@ -230,78 +230,6 @@ function convertSrtToVtt(sourcePath) {
 
 }
 
-function convertVttToSrt(sourcePath) {
-
-    if (
-        !sourcePath ||
-        path.extname(sourcePath).toLowerCase() !== '.vtt'
-    ) {
-        return null;
-    }
-
-    const blocks = fs.readFileSync(sourcePath, 'utf8')
-        .replace(/^\uFEFF/, '')
-        .replace(/\r\n?/g, '\n')
-        .replace(/^WEBVTT[^\n]*\n?/i, '')
-        .split(/\n{2,}/);
-    const cues = [];
-
-    const toSrtTimestamp = (time, milliseconds) => {
-        const parts = time.split(':');
-        const hours = parts.length === 3 ? parts[0] : '0';
-        const minutes = parts.length === 3 ? parts[1] : parts[0];
-        const seconds = parts.length === 3 ? parts[2] : parts[1];
-
-        return (
-            `${hours.padStart(2, '0')}:` +
-            `${minutes.padStart(2, '0')}:` +
-            `${seconds.padStart(2, '0')},` +
-            milliseconds.padEnd(3, '0')
-        );
-    };
-
-    for (const block of blocks) {
-        const lines = block.split('\n');
-        const timingIndex = lines.findIndex(line =>
-            /^\s*(?:\d{1,2}:)?\d{1,2}:\d{2}\.\d{1,3}\s+-->\s*/.test(line)
-        );
-
-        if (timingIndex < 0) continue;
-
-        const timing = lines[timingIndex].match(
-            /^\s*((?:\d{1,2}:)?\d{1,2}:\d{2})\.(\d{1,3})\s+-->\s+((?:\d{1,2}:)?\d{1,2}:\d{2})\.(\d{1,3})(?:\s+.*)?$/
-        );
-
-        if (!timing) continue;
-
-        const text = lines.slice(timingIndex + 1).join('\n').trim();
-
-        if (!text) continue;
-
-        cues.push(
-            `${cues.length + 1}\n` +
-            `${toSrtTimestamp(timing[1], timing[2])} --> ` +
-            `${toSrtTimestamp(timing[3], timing[4])}\n` +
-            text
-        );
-    }
-
-    if (!cues.length) {
-        throw new Error('VTT subtitle contains no convertible cues.');
-    }
-
-    const srtPath = `${sourcePath}.srt`;
-
-    fs.writeFileSync(
-        srtPath,
-        `${cues.join('\n\n')}\n`,
-        'utf8'
-    );
-
-    return srtPath;
-
-}
-
 // ========================================
 // VIDEO INFORMATION
 // ========================================
@@ -574,7 +502,6 @@ async function processVideo(jobData) {
         url,
         subtitle1,
         subtitle2,
-        embedSoftSubtitles = true,
         signal
     } = jobData;
 
@@ -609,15 +536,8 @@ async function processVideo(jobData) {
         `thumb_${id}.jpg`
     );
 
-    const softPath = path.join(
-        tempDir,
-        `soft_${id}.mp4`
-    );
-
     let sub1Vtt = null;
     let sub2Vtt = null;
-    let sub1Srt = null;
-    let sub2Srt = null;
 
     let permanentId = null;
     let telegramFileId = null;
@@ -882,111 +802,6 @@ async function processVideo(jobData) {
         sub1Vtt = convertSrtToVtt(subtitle1);
 
         sub2Vtt = convertSrtToVtt(subtitle2);
-
-        if (embedSoftSubtitles) {
-            sub1Srt = subtitle1 &&
-                path.extname(subtitle1).toLowerCase() === '.vtt'
-                ? convertVttToSrt(sub1Vtt)
-                : subtitle1;
-            sub2Srt = subtitle2 &&
-                path.extname(subtitle2).toLowerCase() === '.vtt'
-                ? convertVttToSrt(sub2Vtt)
-                : subtitle2;
-
-            const tracks = [
-                {
-                    file: sub1Srt,
-                    language: 'sin',
-                    title: 'Sinhala',
-                    isDefault: true
-                },
-                {
-                    file: sub2Srt,
-                    language: 'eng',
-                    title: 'English',
-                    isDefault: false
-                }
-            ].filter(track =>
-                track.file && fs.existsSync(track.file)
-            );
-
-            if (tracks.length) {
-                updateStatus(
-                    'Embedding soft subtitles in MP4',
-                    64
-                );
-
-                const args = [
-                    '-y',
-                    '-i',
-                    outPath
-                ];
-
-                for (const track of tracks) {
-                    args.push('-i', track.file);
-                }
-
-                args.push(
-                    '-map',
-                    '0:v:0',
-                    '-map',
-                    '0:a?',
-                    '-c:v',
-                    'copy',
-                    '-c:a',
-                    'copy'
-                );
-
-                for (let i = 0; i < tracks.length; i++) {
-                    args.push('-map', `${i + 1}:0`);
-                }
-
-                args.push('-c:s', 'mov_text');
-
-                for (let i = 0; i < tracks.length; i++) {
-                    const track = tracks[i];
-                    const stream = `s:${i}`;
-
-                    args.push(
-                        `-metadata:${stream}`,
-                        `language=${track.language}`,
-                        `-metadata:${stream}`,
-                        `title=${track.title}`,
-                        `-disposition:${stream}`,
-                        track.isDefault ? 'default' : '0'
-                    );
-                }
-
-                args.push(
-                    '-movflags',
-                    '+faststart',
-                    '-progress',
-                    'pipe:1',
-                    '-nostats',
-                    softPath
-                );
-
-                await runFFmpeg(
-                    args,
-                    0,
-                    updateStatus,
-                    'Embedding soft subtitles in MP4',
-                    signal
-                );
-
-                if (
-                    !fs.existsSync(softPath) ||
-                    fs.statSync(softPath).size === 0
-                ) {
-                    throw new Error(
-                        'MP4 with soft subtitles was not created or is empty.'
-                    );
-                }
-
-                fs.unlinkSync(outPath);
-                fs.renameSync(softPath, outPath);
-            }
-        }
 
         // ========================================
         // 5. R2 VIDEO UPLOAD
@@ -1360,7 +1175,6 @@ async function processVideo(jobData) {
         const cleanup = [
             rawPath,
             outPath,
-            softPath,
             thumbPath
         ];
 
@@ -1369,9 +1183,7 @@ async function processVideo(jobData) {
 
             cleanup.push(
                 subtitle1,
-                subtitle2,
-                sub1Srt,
-                sub2Srt
+                subtitle2
             );
 
             if (
@@ -1423,6 +1235,5 @@ async function processVideo(jobData) {
 
 module.exports = {
     processVideo,
-    convertSrtToVtt,
-    convertVttToSrt
+    convertSrtToVtt
 };

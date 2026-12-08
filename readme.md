@@ -4,7 +4,7 @@ This project provides a web admin panel for:
 
 - processing direct video links with FFmpeg
 - converting video to H.264/AAC MP4 when required
-- optionally embedding Sinhala and English subtitles as soft MP4 tracks (Sinhala is the default track)
+- embedding Sinhala and English subtitle files
 - uploading videos and subtitles to Cloudflare R2
 - optionally uploading videos to Telegram
 - synchronizing video metadata with the Cloudflare API
@@ -347,10 +347,6 @@ Submit 1 to 10 videos per batch. Each row requires:
 - optional English subtitles
 
 Subtitle files must use `.srt` or `.vtt`.
-
-Soft subtitle embedding is enabled by default and can be turned off before
-submitting a batch. When enabled, VTT files are converted to SRT for the MP4
-track; the existing R2 VTT subtitle uploads continue independently.
 
 The queue processes one job at a time. Processing, queued, cancelling and active jobs survive a server restart according to the stored queue state:
 
