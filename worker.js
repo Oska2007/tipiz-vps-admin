@@ -734,7 +734,7 @@ async function processVideo(jobData) {
                     '-c:v',
                     'libx264',
                     '-preset',
-                    'fast',
+                    'medium',
                     '-crf',
                     '23',
                     '-threads',
