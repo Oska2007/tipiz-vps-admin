@@ -25,7 +25,8 @@ const {
 } = require('@aws-sdk/client-s3');
 
 const {
-    randomUUID
+    randomUUID,
+    createHash
 } = require('crypto');
 
 // ========================================
@@ -54,180 +55,482 @@ const s3Client = new S3Client({
 // SUBTITLE CONVERTER
 // ========================================
 
-function escapeVttText(text) {
+function decodeHtmlEntities(text) {
+    const named = {
+        amp: '&', lt: '<', gt: '>', quot: '"', apos: "'",
+        nbsp: ' ', ensp: ' ', emsp: ' ', thinsp: ' '
+    };
 
-    return text
+    return String(text || '').replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, entity) => {
+        if (entity[0] === '#') {
+            const value = entity[1].toLowerCase() === 'x'
+                ? Number.parseInt(entity.slice(2), 16)
+                : Number.parseInt(entity.slice(1), 10);
+            if (!Number.isInteger(value) || value <= 0 || value > 0x10ffff ||
+                (value >= 0xd800 && value <= 0xdfff)) return '';
+            return String.fromCodePoint(value);
+        }
+        return Object.prototype.hasOwnProperty.call(named, entity.toLowerCase())
+            ? named[entity.toLowerCase()]
+            : match;
+    });
+}
+
+function escapeVttPlainText(text) {
+    return decodeHtmlEntities(String(text || '')
         .replace(/\0/g, '')
-        .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
-        .replace(/\{\\[^}]*\}/g, '')
-        .replace(/\[[^\]]*(?:style|font|color|size|align)[^\]]*\]/gi, '')
-        .replace(/<[^>]*>/g, '')
-        .replace(/&nbsp;|&ensp;|&emsp;|&thinsp;/gi, ' ')
-        .replace(/&#0*38;|&amp;/gi, '&')
-        .replace(/&#0*(\d+);/g, (match, code) => {
-            const value = Number(code);
-            return Number.isSafeInteger(value) && value > 0
-                ? String.fromCodePoint(value)
-                : '';
-        })
-        .replace(/&#x0*([0-9a-f]+);/gi, (match, code) => {
-            const value = Number.parseInt(code, 16);
-            return Number.isSafeInteger(value) && value > 0
-                ? String.fromCodePoint(value)
-                : '';
-        })
+        .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ''))
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/^[\s\u200B-\u200D\uFEFF]+|[\s\u200B-\u200D\uFEFF]+$/g, '')
-        .replace(/[\u200B-\u200D\uFEFF]/g, '');
+        .replace(/>/g, '&gt;');
+}
 
+function parseHtmlAttributes(source) {
+    const attributes = {};
+    const pattern = /([a-z][a-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+    let match;
+    while ((match = pattern.exec(source || ''))) {
+        attributes[match[1].toLowerCase()] = decodeHtmlEntities(match[2] ?? match[3] ?? match[4] ?? '').trim();
+    }
+    return attributes;
+}
+
+function safeCssColor(value) {
+    const color = String(value || '').trim();
+    if (!color || /[;{}<>"'\\]/.test(color)) return null;
+    if (/^#[0-9a-f]{3,4}(?:[0-9a-f]{2})?$/i.test(color)) return color;
+    if (/^(?:rgb|rgba|hsl|hsla)\([\d\s.,%+-]+\)$/i.test(color)) return color;
+    if (/^[a-z]{1,24}$/i.test(color)) return color.toLowerCase();
+    return null;
+}
+
+function safeCssFontFamily(value) {
+    const family = String(value || '').trim().replace(/["'\\<>;{}]/g, '').replace(/\s+/g, ' ');
+    if (!family || family.length > 100 || !/^[\p{L}\p{N} ,._-]+$/u.test(family)) return null;
+    return `"${family}"`;
+}
+
+function safeCssFontSize(value) {
+    const size = String(value || '').trim();
+    if (/^\d+(?:\.\d+)?(?:px|pt|em|rem|%)$/i.test(size)) return size;
+    // Legacy HTML <font size="1..7"> values are approximate relative sizes.
+    const legacy = Number(size);
+    const legacyMap = { 1: '0.75em', 2: '0.875em', 3: '1em', 4: '1.125em', 5: '1.5em', 6: '2em', 7: '3em' };
+    return legacyMap[legacy] || null;
+}
+
+function parseStyleDeclarations(styleText) {
+    const result = {};
+    for (const declaration of String(styleText || '').split(';')) {
+        const colon = declaration.indexOf(':');
+        if (colon < 1) continue;
+        const property = declaration.slice(0, colon).trim().toLowerCase();
+        const value = declaration.slice(colon + 1).trim();
+        if (property === 'color') {
+            const safe = safeCssColor(value);
+            if (safe) result.color = safe;
+        } else if (property === 'background-color') {
+            const safe = safeCssColor(value);
+            if (safe) result['background-color'] = safe;
+        } else if (property === 'font-family') {
+            const safe = safeCssFontFamily(value.split(',')[0]);
+            if (safe) result['font-family'] = safe;
+        } else if (property === 'font-size') {
+            const safe = safeCssFontSize(value);
+            if (safe) result['font-size'] = safe;
+        } else if (property === 'font-weight' && /^(?:normal|bold|[1-9]00)$/i.test(value)) {
+            result['font-weight'] = value.toLowerCase();
+        } else if (property === 'font-style' && /^(?:normal|italic|oblique)$/i.test(value)) {
+            result['font-style'] = value.toLowerCase();
+        } else if (property === 'text-decoration' && /^(?:none|underline|overline|line-through)(?:\s+(?:solid|double|dotted|dashed|wavy))*$/i.test(value)) {
+            result['text-decoration'] = value.toLowerCase();
+        } else if (property === 'opacity' && /^(?:0|1|0?\.\d+)$/.test(value)) {
+            result.opacity = value;
+        }
+    }
+    return result;
+}
+
+function createVttStyleRegistry() {
+    const styles = new Map();
+    return {
+        add(declarations) {
+            const entries = Object.entries(declarations || {}).sort(([a], [b]) => a.localeCompare(b));
+            if (!entries.length) return null;
+            const css = entries.map(([property, value]) => `${property}: ${value}`).join('; ');
+            const className = `tipiz_${createHash('sha1').update(css).digest('hex').slice(0, 10)}`;
+            styles.set(className, css);
+            return className;
+        },
+        toStyleBlock() {
+            if (!styles.size) return '';
+            return 'STYLE\n' + [...styles.entries()]
+                .map(([className, css]) => `::cue(.${className}) { ${css}; }`)
+                .join('\n');
+        }
+    };
+}
+
+function assColorToCss(value) {
+    const match = String(value || '').trim().match(/&H(?:[0-9A-F]{2})?([0-9A-F]{6})&?/i);
+    if (!match) return null;
+    const bgr = match[1];
+    return `#${bgr.slice(4, 6)}${bgr.slice(2, 4)}${bgr.slice(0, 2)}`;
+}
+
+function applyAssOverrides(state, overrideText) {
+    const commands = String(overrideText || '').match(/\\(?:1c|c|fs|fn|b|i|u|s|alpha|1a|r)(?:[^\\]*)/gi) || [];
+    for (const command of commands) {
+        const match = command.match(/^\\(1c|c|fs|fn|b|i|u|s|alpha|1a|r)(.*)$/i);
+        if (!match) continue;
+        const name = match[1].toLowerCase();
+        const value = match[2].trim();
+        if (name === 'r') {
+            for (const key of Object.keys(state)) delete state[key];
+        } else if (name === '1c' || name === 'c') {
+            const color = assColorToCss(value);
+            if (color) state.color = color;
+        } else if (name === 'fs') {
+            const size = safeCssFontSize(`${value}px`);
+            if (size) state['font-size'] = size;
+        } else if (name === 'fn') {
+            const family = safeCssFontFamily(value);
+            if (family) state['font-family'] = family;
+        } else if (name === 'b') {
+            if (/^-?\d+$/.test(value)) state['font-weight'] = Number(value) === 0 ? 'normal' : 'bold';
+        } else if (name === 'i') {
+            if (/^-?\d+$/.test(value)) state['font-style'] = Number(value) === 0 ? 'normal' : 'italic';
+        } else if (name === 'u') {
+            if (/^-?\d+$/.test(value)) state['text-decoration'] = Number(value) === 0 ? 'none' : 'underline';
+        } else if (name === 's') {
+            if (/^-?\d+$/.test(value)) state['text-decoration'] = Number(value) === 0 ? 'none' : 'line-through';
+        } else if (name === 'alpha' || name === '1a') {
+            const alpha = value.match(/&H([0-9A-F]{2})&?/i);
+            if (alpha) state.opacity = String(Number((255 - parseInt(alpha[1], 16)) / 255).toFixed(3));
+        }
+    }
+}
+
+function fontTagDeclarations(attributes) {
+    const declarations = {};
+    const color = safeCssColor(attributes.color);
+    if (color) declarations.color = color;
+    const family = safeCssFontFamily(attributes.face);
+    if (family) declarations['font-family'] = family;
+    const size = safeCssFontSize(attributes.size);
+    if (size) declarations['font-size'] = size;
+    Object.assign(declarations, parseStyleDeclarations(attributes.style));
+    return declarations;
+}
+
+/**
+ * Convert common SRT/HTML/ASS styling into valid WebVTT cue markup.
+ * Text, line breaks, bold/italic/underline and supported font styling are retained.
+ */
+function convertCueMarkupToVtt(rawText, styleRegistry) {
+    const source = String(rawText || '')
+        .replace(/\0/g, '')
+        .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+    const tokenPattern = /(\{\\[^}]*\}|<\/?[a-z][^>]*>|<(?:\d{2}:)?\d{2}:\d{2}\.\d{3}>)/gi;
+    const pieces = source.split(tokenPattern);
+    const stack = [];
+    const assState = {};
+    const output = [];
+
+    const emitText = text => {
+        if (!text) return;
+        const className = styleRegistry.add(assState);
+        const escaped = escapeVttPlainText(text);
+        output.push(className ? `<c.${className}>${escaped}</c>` : escaped);
+    };
+
+    for (const piece of pieces) {
+        if (!piece) continue;
+        if (/^\{\\[^}]*\}$/.test(piece)) {
+            applyAssOverrides(assState, piece.slice(1, -1));
+            continue;
+        }
+
+        // WebVTT inline timestamp tags are valid cue markup and must remain intact.
+        if (/^<(?:\d{2}:)?\d{2}:\d{2}\.\d{3}>$/.test(piece)) {
+            output.push(piece);
+            continue;
+        }
+
+        const tagMatch = piece.match(/^<\s*(\/?)\s*([a-z][a-z0-9]*)\b([^>]*)>$/i);
+        if (!tagMatch) {
+            emitText(piece);
+            continue;
+        }
+        const closing = Boolean(tagMatch[1]);
+        const tagName = tagMatch[2].toLowerCase();
+        const attrText = tagMatch[3] || '';
+
+        if (closing) {
+            const index = stack.map(item => item.name).lastIndexOf(tagName);
+            if (index >= 0) {
+                for (let i = stack.length - 1; i >= index; i--) output.push(stack[i].close);
+                stack.length = index;
+            }
+            continue;
+        }
+
+        if (tagName === 'br') {
+            output.push('\n');
+            continue;
+        }
+        if (tagName === 'font' || tagName === 'span') {
+            const attributes = parseHtmlAttributes(attrText);
+            const declarations = tagName === 'font'
+                ? fontTagDeclarations(attributes)
+                : parseStyleDeclarations(attributes.style);
+            const className = styleRegistry.add(declarations);
+            if (className) {
+                output.push(`<c.${className}>`);
+                stack.push({ name: tagName, close: '</c>' });
+            } else {
+                stack.push({ name: tagName, close: '' });
+            }
+            continue;
+        }
+        if (tagName === 'b' || tagName === 'strong') {
+            output.push('<b>'); stack.push({ name: tagName, close: '</b>' }); continue;
+        }
+        if (tagName === 'i' || tagName === 'em') {
+            output.push('<i>'); stack.push({ name: tagName, close: '</i>' }); continue;
+        }
+        if (tagName === 'u') {
+            output.push('<u>'); stack.push({ name: tagName, close: '</u>' }); continue;
+        }
+        if (tagName === 's' || tagName === 'strike' || tagName === 'del') {
+            const className = styleRegistry.add({ 'text-decoration': 'line-through' });
+            if (className) output.push(`<c.${className}>`);
+            stack.push({ name: tagName, close: className ? '</c>' : '' });
+            continue;
+        }
+
+        // Keep existing valid WebVTT cue tags (and inline timestamps) intact.
+        if (tagName === 'c') {
+            const classes = attrText.trim().replace(/^[.\s]+/, '').replace(/[^a-zA-Z0-9_-]/g, ' ')
+                .trim().split(/\s+/).filter(Boolean).join('.');
+            const open = classes ? `<c.${classes}>` : '<c>';
+            output.push(open); stack.push({ name: 'c', close: '</c>' }); continue;
+        }
+        if (tagName === 'v' || tagName === 'lang') {
+            const attribute = decodeHtmlEntities(attrText.trim()).replace(/[<>]/g, '').replace(/[^\p{L}\p{N} _.-]/gu, '').trim();
+            output.push(`<${tagName}${attribute ? ` ${attribute}` : ''}>`);
+            stack.push({ name: tagName, close: `</${tagName}>` }); continue;
+        }
+        if (tagName === 'ruby' || tagName === 'rt') {
+            output.push(`<${tagName}>`); stack.push({ name: tagName, close: `</${tagName}>` }); continue;
+        }
+
+        // Unknown HTML tags are removed, while their visible text is retained.
+    }
+
+    // Close any unclosed tags to avoid leaking formatting into the next cue.
+    for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i].close) output.push(stack[i].close);
+    }
+    return output.join('').replace(/[\t ]+\n/g, '\n').trim();
+}
+
+function addGeneratedStyleBlock(preCueBlocks, styleRegistry) {
+    const generated = styleRegistry.toStyleBlock();
+    if (generated) preCueBlocks.push(generated);
+}
+
+
+function normalizePromotionalText(text) {
+    return String(text || '')
+        .normalize('NFKC')
+        .replace(/[\u200B-\u200D\uFEFF]/g, '')
+        // Strip common ASS/SSA override tags and HTML subtitle styling before
+        // checking the visible words. This covers <font>, <i>, <b>, and {\...}.
+        .replace(/\{\\[^}]*\}/g, ' ')
+        .replace(/<[^>]*>/g, ' ')
+        .replace(/&nbsp;|&ensp;|&emsp;|&thinsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/[\[({]\s*dot\s*[\])}]/gi, '.')
+        .replace(/\s+dot\s+/gi, '.')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function isPromotionalSubtitleCue(text) {
+    const value = normalizePromotionalText(text);
+    if (!value) return false;
+
+    // Translator / subtitler credits. Match credit-style cue headings rather
+    // than every occurrence of words such as "translation" in normal dialogue.
+    const sinhalaCreditHeading = /^(?:මෙම\s*)?(?:සිංහල\s*)?උපසිරැසි\s*(?:ගැන්වීම|ගැන්වූයේ|ගැන්වූවේ|නිර්මාණය|සකස්\s*කළේ|පරිවර්තනය\s*කළේ|සංස්කරණය\s*කළේ)/i;
+    const sinhalaCreditRights = /(?:පරිවර්තක(?:යාගේ|ගේ)?\s*අයිතිය|පරිවර්තන\s*අයිතිය|උපසිරැසි\s*අයිතිය|අයිතිය\s*(?:සුරකින්න|ආරක්ෂා\s*කරන්න))/i;
+    const englishCreditHeading = /^(?:(?:sinhala\s+)?subtitles?\s*(?::|-)?\s*(?:translated\s+)?by\b|translated\s+(?:into\s+[a-z]+\s+)?by\b|translation\s+by\b|subtitle\s+translation\s+by\b|(?:subtitles?|captions?)\s+(?:provided|created|prepared|synced|edited|produced|released)\s+by\b)/i;
+    const englishCreditRights = /\b(?:please\s+)?respect\s+(?:the\s+)?(?:translator'?s?|translators'?|translation|subtitler'?s?)\s+rights\b|\b(?:translator|translation|subtitle)\s+copyright\b|\ball\s+rights\s+reserved\b|\bcopyright\s*(?:©|\(c\))?\s*\d{4}\b/i;
+    const sinhalaVideoDisclaimer = /(?:වීඩියෝ\s*පිටපත|වීඩියෝව).*(?:කිසිදු\s*)?වගකීමක්.*(?:අප\s*සතුව|අපි|අපට).*(?:නොමැත|නැත)/i;
+    const englishVideoDisclaimer = /^(?:(?:we\s+)?(?:do\s+not|take\s+no|accept\s+no)\s+responsibility\s+(?:for|of)\s+(?:the\s+)?(?:video|copy|source)|no\s+responsibility\s+(?:is\s+)?(?:taken|accepted)\b)/i;
+
+    if (sinhalaCreditHeading.test(value) || sinhalaCreditRights.test(value) ||
+        englishCreditHeading.test(value) || englishCreditRights.test(value) ||
+        sinhalaVideoDisclaimer.test(value) || englishVideoDisclaimer.test(value)) {
+        return true;
+    }
+
+    // Subtitle-provider / release credits. These are commonly shown as a
+    // full-screen opening card and are not part of the film dialogue.
+    if (/^(?:these\s+)?subtitles?\s+(?:were\s+)?(?:provided|released|distributed|published|brought\s+to\s+you)\s+by\b/i.test(value) ||
+        /^(?:මෙම\s*)?උපසිරැසි.*(?:අඩවිය|වෙබ්\s*අඩවිය).*(?:නිකුත්|ලබා\s*දුන්|බෙදා\s*හැර|ප්‍රකාශ)/i.test(value)) {
+        return true;
+    }
+
+    // Known site name. Keep this list extensible for future additions.
+    if (/\bupasirasi\.com\b/i.test(value)) return true;
+
+    // A real URL or domain is a strong signal when it appears as a short
+    // standalone credit/link, or alongside language that asks viewers to use it.
+    const hasWebAddress = /(?:https?:\/\/|ftp:\/\/|www\.)?\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b(?:\/[a-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?/i.test(value);
+    const hasObviousUrl = /(?:https?:\/\/|ftp:\/\/|www\.)/i.test(value);
+
+    const actionWords = /\b(?:visit|go\s+to|check\s+out|download|watch|stream|browse|open|join|follow|subscribe|like|share|support|find\s+us|join\s+us|get\s+it|available|exclusive|provided|brought\s+to\s+you|more\s+(?:movies|films|episodes|subtitles|updates)|present(?:s|ed)|powered)\b/i.test(value) ||
+        /(?:පිවිසෙන්න|වෙත\s*යන්න|බලන්න\s*එන්න|නරඹන්න\s*එන්න|බාගත\s*කරගන්න|බාගන්න|ලබාගන්න|එකතු\s*වන්න|අනුගමනය\s*කරන්න|සබ්ස්ක්‍රයිබ්|ලයික්\s*කරන්න|ෆොලෝ\s*කරන්න|අපගේ\s*අඩවිය|අපේ\s*අඩවිය|වෙබ්\s*අඩවිය)/i.test(value);
+
+    const onlineDestinations = /\b(?:website|web\s*site|site|channel|page|telegram|whatsapp|facebook|instagram|tiktok|youtube|discord|twitter|x\.com|viber|imo|messenger|patreon|streaming|app|group|platform|social\s+media|blog|forum|community|online)\b/i.test(value) ||
+        /(?:වෙබ්\s*අඩවිය|අඩවිය|ටෙලිග්‍රෑම්|ෆේස්බුක්|වට්ස්ඇප්|යූටියුබ්|චැනල්|පේජ්|සමාජ\s*ජාල)/i.test(value);
+    const hasSocialHandle = /@[a-z0-9_.]{3,}/i.test(value);
+
+    const isBareWebAddress = /^[\s\"'(<]*((?:https?:\/\/|ftp:\/\/)?(?:www\.)?(?:[a-z0-9-]+\.)+[a-z]{2,24}(?:\/[^\s]*)?)[\s\"')>.,]*$/i.test(value);
+
+    // Direct links, bare domain watermarks and URLs promoted with a call to action.
+    if (hasWebAddress && (
+        hasObviousUrl ||
+        isBareWebAddress ||
+        actionWords ||
+        onlineDestinations
+    )) return true;
+
+    // Social/community promotion: only remove when a call-to-action is tied
+    // to an online platform, avoiding ordinary dialogue that merely names one.
+    if (actionWords && (onlineDestinations || hasSocialHandle) && value.length <= 320) return true;
+
+    // Sinhala subtitle-site advertising.
+    if (/සිංහල\s*උපසිරැසි/i.test(value) &&
+        /(?:බලන්න\s*එන්න|නරඹන්න|බලන්න)/i.test(value) &&
+        value.length < 180) return true;
+
+    // Common subtitle / movie-site advertising that names a brand without a URL.
+    const subtitleOrMovieTopic = /\b(?:sinhala\s*)?(?:subtitles?|movies?|films?|episodes?|series)\b/i.test(value) ||
+        /(?:සිංහල\s*උපසිරැසි|චිත්‍රපට|කතාමාලා|ටෙලිනාට්‍ය|උපසිරැසි)/i.test(value);
+    const destinationLanguage = /\b(?:at|from|through|via|our|official)\b/i.test(value) ||
+        /(?:අපගේ|අපේ|වෙත|වෙතින්|හරහා|තුළින්)/i.test(value);
+    if (subtitleOrMovieTopic && actionWords && destinationLanguage && value.length <= 320) {
+        return true;
+    }
+
+    return false;
 }
 
 function cleanVttSource(sourcePath) {
-
-    if (
-        !sourcePath ||
-        path.extname(sourcePath).toLowerCase() !== '.vtt'
-    ) {
-        return sourcePath;
-    }
+    if (!sourcePath || path.extname(sourcePath).toLowerCase() !== '.vtt') return sourcePath;
 
     const source = fs.readFileSync(sourcePath, 'utf8')
         .replace(/^\uFEFF/, '')
         .replace(/\r\n?/g, '\n');
+    const lines = source.split('\n');
+    const headerIndex = lines.findIndex(line => /^WEBVTT(?:\s|$)/i.test(line));
+    if (headerIndex < 0) throw new Error('Invalid VTT file: WEBVTT header is missing.');
 
-    const blocks = source.replace(/^WEBVTT[^\n]*\n?/i, '')
-        .split(/\n{2,}/);
-
-    const cues = [];
+    // Keep the WEBVTT header and any header metadata exactly as supplied.
+    let firstBlockIndex = lines.findIndex((line, index) => index > headerIndex && line.trim() === '');
+    if (firstBlockIndex < 0) firstBlockIndex = lines.length;
+    const header = lines.slice(0, firstBlockIndex).join('\n').trimEnd();
+    const body = lines.slice(firstBlockIndex).join('\n').replace(/^\n+/, '');
+    const blocks = body ? body.split(/\n{2,}/) : [];
+    const styleRegistry = createVttStyleRegistry();
+    const preCueBlocks = [];
+    const cueBlocks = [];
 
     for (const block of blocks) {
-        const lines = block.split('\n');
-
-        if (
-            !lines.length ||
-            /^NOTE(?:\s|$)/i.test(lines[0]) ||
-            /^STYLE(?:\s|$)/i.test(lines[0]) ||
-            /^REGION(?:\s|$)/i.test(lines[0])
-        ) {
+        if (!block.trim()) continue;
+        const blockLines = block.split('\n');
+        if (/^STYLE(?:\s|$)/i.test(blockLines[0])) {
+            preCueBlocks.push(block);
+            continue;
+        }
+        if (/^(?:NOTE|REGION)(?:\s|$)/i.test(blockLines[0])) {
+            preCueBlocks.push(block);
             continue;
         }
 
-        const timingIndex = lines.findIndex(line =>
-            /^\s*(?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{1,3}\s+-->\s*/.test(line)
+        const timingIndex = blockLines.findIndex(line =>
+            /^\s*(?:\d{1,2}:)?\d{1,2}:\d{2}\.\d{1,3}\s+-->\s*(?:\d{1,2}:)?\d{1,2}:\d{2}\.\d{1,3}(?:\s|$)/.test(line)
         );
-
-        if (timingIndex < 0) continue;
-
-        const timingParts = lines[timingIndex].split(/\s+-->\s+/);
-        const timing = timingParts.length === 2
-            ? `${timingParts[0].trim().replace(',', '.')} --> ${timingParts[1].trim().replace(',', '.').split(/\s+/)[0]}`
-            : '';
-
-        if (!timing) continue;
-
-        const text = escapeVttText(
-            lines.slice(timingIndex + 1).join('\n').trim()
-        );
-
-        if (text) {
-            cues.push(`${timing}\n${text}`);
+        if (timingIndex < 0) {
+            // Preserve unrecognized metadata blocks instead of silently discarding them.
+            preCueBlocks.push(block);
+            continue;
         }
+
+        const rawText = blockLines.slice(timingIndex + 1).join('\n').trim();
+        if (!rawText || isPromotionalSubtitleCue(rawText)) continue;
+
+        const leadingLines = blockLines.slice(0, timingIndex);
+        const timingLine = blockLines[timingIndex];
+        const convertedText = convertCueMarkupToVtt(rawText, styleRegistry);
+        if (!convertedText) continue;
+        cueBlocks.push([...leadingLines, timingLine, convertedText].join('\n'));
     }
 
+    addGeneratedStyleBlock(preCueBlocks, styleRegistry);
+    const output = [header, ...preCueBlocks, ...cueBlocks].filter(Boolean).join('\n\n');
     const cleanPath = `${sourcePath}.clean.vtt`;
-
-    fs.writeFileSync(
-        cleanPath,
-        `WEBVTT\n\n${cues.join('\n\n')}\n`,
-        'utf8'
-    );
-
+    fs.writeFileSync(cleanPath, `${output}\n`, 'utf8');
     return cleanPath;
-
 }
 
 function convertSrtToVtt(sourcePath) {
-
-    if (!sourcePath) {
-        return null;
-    }
-
+    if (!sourcePath) return null;
     const extension = path.extname(sourcePath).toLowerCase();
+    if (extension === '.vtt') return cleanVttSource(sourcePath);
+    if (extension !== '.srt') return null;
 
-    if (extension === '.vtt') {
-        return cleanVttSource(sourcePath);
-    }
-
-    if (extension !== '.srt') {
-        return null;
-    }
-
-    const vttPath = `${sourcePath}.vtt`;
-
-    let srt = fs.readFileSync(
-        sourcePath,
-        'utf8'
-    )
+    const srt = fs.readFileSync(sourcePath, 'utf8')
         .replace(/^\uFEFF/, '')
         .replace(/\r\n?/g, '\n')
         .trim();
-
+    const styleRegistry = createVttStyleRegistry();
     const cues = srt.split(/\n{2,}/)
         .map(block => {
-
             const lines = block.split('\n');
-
             const index = lines.findIndex(line =>
                 /^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s+-->/.test(line)
             );
-
             if (index < 0) return null;
 
-            const parts = lines[index].split(
-                /\s+-->\s+/
-            );
-
+            const rawText = lines.slice(index + 1).join('\n').trim();
+            if (!rawText || isPromotionalSubtitleCue(rawText)) return null;
+            const parts = lines[index].split(/\s+-->\s+/);
             if (parts.length !== 2) return null;
 
-            const normalize = value =>
-                value.trim()
-                    .replace(',', '.')
-                    .replace(
-                        /(\d{2}:\d{2}:\d{2}\.\d{1,2})(?!\d)/,
-                        t => t.padEnd(12, '0')
-                    );
-
-            const endParts = parts[1].split(/\s+/);
-
-            const timing =
-                `${normalize(parts[0])} --> ` +
-                `${normalize(endParts[0])}` +
-                (
-                    endParts.length > 1
-                        ? ' ' + endParts.slice(1).join(' ')
-                        : ''
-                );
-
-            return (
-                `${timing}\n` +
-                escapeVttText(
-                    lines.slice(index + 1).join('\n').trim()
-                )
-            );
-
+            const normalizeTimestamp = value => {
+                const timestamp = value.trim().replace(',', '.');
+                const match = timestamp.match(/^(\d{2}:\d{2}:\d{2})\.(\d{1,3})$/);
+                return match ? `${match[1]}.${match[2].padEnd(3, '0')}` : timestamp;
+            };
+            const start = normalizeTimestamp(parts[0]);
+            const endParts = parts[1].trim().split(/\s+/);
+            const end = normalizeTimestamp(endParts[0]);
+            const settings = endParts.length > 1 ? ` ${endParts.slice(1).join(' ')}` : '';
+            const timing = `${start} --> ${end}${settings}`;
+            const convertedText = convertCueMarkupToVtt(rawText, styleRegistry);
+            return convertedText ? `${timing}\n${convertedText}` : null;
         })
         .filter(Boolean);
 
-    fs.writeFileSync(
-        vttPath,
-        `WEBVTT\n\n${cues.join('\n\n')}\n`,
-        'utf8'
-    );
-
+    const styleBlock = styleRegistry.toStyleBlock();
+    const output = ['WEBVTT', styleBlock, ...cues].filter(Boolean).join('\n\n');
+    const vttPath = `${sourcePath}.vtt`;
+    fs.writeFileSync(vttPath, `${output}\n`, 'utf8');
     return vttPath;
-
 }
 
 // ========================================
@@ -1235,5 +1538,6 @@ async function processVideo(jobData) {
 
 module.exports = {
     processVideo,
-    convertSrtToVtt
+    convertSrtToVtt,
+    isPromotionalSubtitleCue
 };

@@ -1,4 +1,4 @@
-# TIPIZ VPS Admin Panel
+# TIPIZ VPS Admin Panel – V4 Subtitle Formatting Preservation
 
 This project provides a web admin panel for:
 
@@ -347,6 +347,45 @@ Submit 1 to 10 videos per batch. Each row requires:
 - optional English subtitles
 
 Subtitle files must use `.srt` or `.vtt`.
+
+During SRT/VTT conversion, the subtitle cleaner removes likely third-party
+promotional and credit-card cues in both Sinhala and English. It detects direct
+URLs/domains (including common spaced `dot` forms), website calls to action,
+movie/subtitle-site promotions, and social-channel promotions such as Telegram,
+WhatsApp, Facebook, Instagram, YouTube, and similar platforms. It also removes
+subtitle-provider/release credits, translator/subtitler credit cards, and clear
+translator or subtitle copyright notices. Matching is performed against visible
+cue text after HTML and ASS/SSA styling instructions are excluded from the
+classification check.
+
+V4 also preserves common subtitle formatting when writing VTT:
+
+- HTML `<font color="...">` colors become WebVTT `<c.class>` markup plus a
+  generated `STYLE` / `::cue(.class)` rule.
+- Common `face`, `size`, and inline CSS font properties are converted to
+  supported WebVTT cue styles where possible.
+- `<b>`, `<i>`, and `<u>` are retained as valid WebVTT cue markup.
+- Common ASS/SSA primary-color, font-size, font-family, bold, italic,
+  underline, strike-through, and alpha override tags are mapped to WebVTT
+  class styles where possible.
+- Existing valid VTT `STYLE` blocks, cue identifiers, cue settings, existing
+  WebVTT classes, and inline timestamp tags are retained.
+
+Only a matching promotional/credit cue is removed; the original timing line of
+every retained VTT cue is preserved. SRT timestamps are converted to the
+WebVTT dot-millisecond syntax without changing their represented times.
+Ordinary dialogue that merely mentions a website or social platform is
+intended to remain. The detector uses text patterns, so it cannot identify an
+unknown site brand when no URL or promotional wording is present, and no
+text-only detector can guarantee every advert without any risk of false
+positives. Review unusual subtitle files when exact cue preservation is
+critical.
+
+VTT color/font rendering depends on the playback application's WebVTT `STYLE`
+and `::cue` support. A requested font face must also be installed/available to
+the playback environment; some third-party players may ignore embedded VTT
+styles.
+
 
 The queue processes one job at a time. Processing, queued, cancelling and active jobs survive a server restart according to the stored queue state:
 
